@@ -61,6 +61,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
         private readonly IServerApplicationPaths _applicationPaths;
         private readonly RefreshStatusService _refreshStatusService;
         private readonly Microsoft.Extensions.Logging.ILoggerFactory _loggerFactory;
+        private readonly ShuffleService _shuffleService;
         private readonly SmartListImageService? _imageService;
 
         // Queue data structures
@@ -91,6 +92,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
             IServerApplicationPaths applicationPaths,
             RefreshStatusService refreshStatusService,
             Microsoft.Extensions.Logging.ILoggerFactory loggerFactory,
+            ShuffleService shuffleService,
             SmartListImageService? imageService = null)
         {
             _logger = logger;
@@ -103,6 +105,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
             _applicationPaths = applicationPaths;
             _refreshStatusService = refreshStatusService;
             _loggerFactory = loggerFactory;
+            _shuffleService = shuffleService;
             _imageService = imageService;
 
             // Start background processing task
@@ -624,6 +627,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
                 _userDataManager,
                 playlistServiceLogger,
                 _providerManager,
+                _shuffleService,
                 _imageService);
         }
 

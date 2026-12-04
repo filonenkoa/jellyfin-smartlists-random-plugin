@@ -55,7 +55,8 @@ namespace Jellyfin.Plugin.SmartLists.Api.Controllers
         RefreshStatusService refreshStatusService,
         RefreshQueueService refreshQueueService,
         SmartListImageService imageService,
-        IBackupService backupService) : ControllerBase
+        IBackupService backupService,
+        ShuffleService shuffleService) : ControllerBase
     {
         private readonly ILoggerFactory _loggerFactory = loggerFactory;
         private readonly IServerApplicationPaths _applicationPaths = applicationPaths;
@@ -70,6 +71,7 @@ namespace Jellyfin.Plugin.SmartLists.Api.Controllers
         private readonly RefreshQueueService _refreshQueueService = refreshQueueService;
         private readonly SmartListImageService _imageService = imageService;
         private readonly IBackupService _backupService = backupService;
+        private readonly ShuffleService _shuffleService = shuffleService;
 
         private Services.Playlists.PlaylistStore GetPlaylistStore()
         {
@@ -91,7 +93,7 @@ namespace Jellyfin.Plugin.SmartLists.Api.Controllers
             {
                 // Use a generic wrapper logger that implements ILogger<PlaylistService>
                 var playlistServiceLogger = new ServiceLoggerAdapter<Services.Playlists.PlaylistService>(logger);
-                return new Services.Playlists.PlaylistService(_userManager, _libraryManager, _playlistManager, _userDataManager, playlistServiceLogger, _providerManager, _imageService);
+                return new Services.Playlists.PlaylistService(_userManager, _libraryManager, _playlistManager, _userDataManager, playlistServiceLogger, _providerManager, _shuffleService, _imageService);
             }
             catch (Exception ex)
             {

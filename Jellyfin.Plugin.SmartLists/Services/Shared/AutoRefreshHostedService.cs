@@ -51,7 +51,8 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
 
                 var fileSystem = new SmartListFileSystem(serverApplicationPaths);
                 var playlistStore = new PlaylistStore(fileSystem);
-                var playlistService = new PlaylistService(userManager, libraryManager, playlistManager, userDataManager, playlistServiceLogger, providerManager);
+                var shuffleService = _serviceProvider.GetRequiredService<ShuffleService>();
+                var playlistService = new PlaylistService(userManager, libraryManager, playlistManager, userDataManager, playlistServiceLogger, providerManager, shuffleService);
 
                 var collectionServiceLogger = loggerFactory.CreateLogger<CollectionService>();
                 var collectionStore = new CollectionStore(fileSystem);

@@ -32,6 +32,11 @@ namespace Jellyfin.Plugin.SmartLists
             serviceCollection.AddSingleton<PlaylistStore>();
             serviceCollection.AddSingleton<CollectionStore>();
 
+            // Register shuffle services (singletons: ShuffleService's per-(playlist, user)
+            // locks are instance state, so every consumer must share one instance)
+            serviceCollection.AddSingleton<ShuffleStateStore>();
+            serviceCollection.AddSingleton<ShuffleService>();
+
             // Register playlist and collection services
             serviceCollection.AddSingleton<PlaylistService>();
             serviceCollection.AddSingleton<CollectionService>();
@@ -57,6 +62,7 @@ namespace Jellyfin.Plugin.SmartLists
                 var refreshStatusService = sp.GetRequiredService<RefreshStatusService>();
                 var loggerFactory = sp.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>();
                 var imageService = sp.GetRequiredService<SmartListImageService>();
+                var shuffleService = sp.GetRequiredService<ShuffleService>();
 
                 var queueService = new RefreshQueueService(
                     logger,
@@ -69,6 +75,7 @@ namespace Jellyfin.Plugin.SmartLists
                     applicationPaths,
                     refreshStatusService,
                     loggerFactory,
+                    shuffleService,
                     imageService);
 
                 // Set the reference in RefreshStatusService

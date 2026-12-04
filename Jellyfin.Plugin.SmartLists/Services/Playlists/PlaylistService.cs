@@ -38,6 +38,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
         private readonly IUserDataManager _userDataManager;
         private readonly ILogger<PlaylistService> _logger;
         private readonly IProviderManager _providerManager;
+        private readonly ShuffleService _shuffleService;
         private readonly SmartListImageService? _imageService;
 
         public PlaylistService(
@@ -47,6 +48,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
             IUserDataManager userDataManager,
             ILogger<PlaylistService> logger,
             IProviderManager providerManager,
+            ShuffleService shuffleService,
             SmartListImageService? imageService = null)
         {
             _userManager = userManager;
@@ -55,6 +57,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
             _userDataManager = userDataManager;
             _logger = logger;
             _providerManager = providerManager;
+            _shuffleService = shuffleService;
             _imageService = imageService;
         }
 
@@ -150,187 +153,235 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
                 // Report initial total items count
                 progressCallback?.Invoke(0, allUserMedia.Length);
 
-                var newItems = smartPlaylist.FilterPlaylistItems(allUserMedia, _libraryManager, user, refreshCache, _userDataManager, logger, progressCallback).ToArray();
-                logger.LogDebug("Playlist {PlaylistName} filtered to {FilteredCount} items from {TotalCount} total items",
-                    dto.Name, newItems.Length, allUserMedia.Length);
+                var shuffleEnabled = dto.ShuffleMode == ShuffleMode.RoundBased;
+                var filterResult = smartPlaylist.TryFilterPlaylistItems(
+                    allUserMedia,
+                    _libraryManager,
+                    user,
+                    refreshCache,
+                    _userDataManager,
+                    logger,
+                    progressCallback,
+                    applyGlobalLimits: !shuffleEnabled);
 
-                // Create a lookup dictionary for O(1) access while preserving order from newItems
-                var mediaLookup = allUserMedia.ToDictionary(m => m.Id, m => m);
-                var newLinkedChildren = newItems
-                    .Where(itemId => mediaLookup.ContainsKey(itemId))
-                    .Select(itemId => new LinkedChild { ItemId = itemId, Path = mediaLookup[itemId].Path })
-                    .ToArray();
-
-                // Calculate playlist statistics from the same filtered list used for the actual playlist
-                dto.ItemCount = newLinkedChildren.Length;
-                dto.TotalRuntimeMinutes = RuntimeCalculator.CalculateTotalRuntimeMinutes(
-                    newLinkedChildren.Where(lc => lc.ItemId.HasValue).Select(lc => lc.ItemId!.Value).ToArray(),
-                    mediaLookup,
-                    logger);
-                logger.LogDebug("Calculated playlist stats: {ItemCount} items, {TotalRuntime} minutes total playtime",
-                    dto.ItemCount, dto.TotalRuntimeMinutes);
-
-                // Try to find existing playlist by Jellyfin playlist ID first, then by current naming format, then by old format
-                Playlist? existingPlaylist = null;
-
-                // For multi-user playlists, find the JellyfinPlaylistId for this specific user
-                string? jellyfinPlaylistIdForUser = null;
-                if (dto.UserPlaylists != null && dto.UserPlaylists.Count > 0)
+                if (shuffleEnabled && !filterResult.Success)
                 {
-                    var userMapping = dto.UserPlaylists.FirstOrDefault(m => string.Equals(m.UserId, user.Id.ToString("N"), StringComparison.OrdinalIgnoreCase));
-                    jellyfinPlaylistIdForUser = userMapping?.JellyfinPlaylistId;
-                }
-                else
-                {
-                    // Fallback to top-level JellyfinPlaylistId (backwards compatibility)
-                    jellyfinPlaylistIdForUser = dto.JellyfinPlaylistId;
+                    logger.LogWarning("Shuffle refresh for playlist '{PlaylistName}' skipped because rule evaluation failed.", dto.Name);
+                    return (false, "Rule evaluation failed; shuffle round left unchanged", string.Empty);
                 }
 
-                logger.LogDebug("Looking for playlist: User={UserId}, JellyfinPlaylistId={JellyfinPlaylistId}",
-                    user.Id, jellyfinPlaylistIdForUser);
-
-                // First try to find by Jellyfin playlist ID (most reliable)
-                if (!string.IsNullOrEmpty(jellyfinPlaylistIdForUser) && Guid.TryParse(jellyfinPlaylistIdForUser, out var parsedJellyfinPlaylistId))
+                // Hold the shuffle lock across the state reconcile and the playlist write so a
+                // concurrent playback stop cannot race this refresh. Rule evaluation above runs
+                // without the lock so a long filter run never blocks playback.
+                IAsyncDisposable? shuffleLock = null;
+                try
                 {
-                    if (_libraryManager.GetItemById(parsedJellyfinPlaylistId) is Playlist playlistById)
+                    if (shuffleEnabled && Guid.TryParse(dto.Id, out var smartListId))
                     {
-                        existingPlaylist = playlistById;
-                        logger.LogDebug("Found existing playlist by Jellyfin playlist ID: {JellyfinPlaylistId} - {PlaylistName}",
-                            jellyfinPlaylistIdForUser, existingPlaylist.Name);
+                        shuffleLock = await _shuffleService.AcquireLockAsync(smartListId, user.Id, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    // Create a lookup dictionary for O(1) access while preserving order from newItems
+                    var mediaLookup = allUserMedia.ToDictionary(m => m.Id, m => m);
+
+                    IReadOnlyList<Guid> window;
+                    if (shuffleEnabled)
+                    {
+                        window = await _shuffleService.ReconcileCoreAsync(dto, user, filterResult.Items, mediaLookup, cancellationToken).ConfigureAwait(false);
                     }
                     else
                     {
-                        logger.LogDebug("No playlist found by Jellyfin playlist ID: {JellyfinPlaylistId}", jellyfinPlaylistIdForUser);
-                    }
-                }
-
-                // Note: Legacy name-based fallback removed - all playlists should now have JellyfinPlaylistId
-
-                // Now that we've found the existing playlist (or not), apply the new naming format
-                var smartPlaylistName = NameFormatter.FormatPlaylistName(dto.Name);
-
-                if (existingPlaylist != null)
-                {
-                    logger.LogDebug("Processing existing playlist: {PlaylistName} (ID: {PlaylistId})", existingPlaylist.Name, existingPlaylist.Id);
-
-                    // Check if the playlist name needs to be updated
-                    var currentName = existingPlaylist.Name;
-                    var expectedName = smartPlaylistName;
-                    var nameChanged = currentName != expectedName;
-
-                    if (nameChanged)
-                    {
-                        logger.LogDebug("Playlist name changing from '{OldName}' to '{NewName}'", currentName, expectedName);
-                        existingPlaylist.Name = expectedName;
+                        await _shuffleService.ClearAsync(dto.Id, cancellationToken).ConfigureAwait(false);
+                        window = filterResult.Items;
                     }
 
-                    // Check if ownership needs to be updated
-                    var ownershipChanged = existingPlaylist.OwnerUserId != user.Id;
-                    if (ownershipChanged)
-                    {
-                        logger.LogDebug("Playlist ownership changing from {OldOwner} to {NewOwner}", existingPlaylist.OwnerUserId, user.Id);
-                        existingPlaylist.OwnerUserId = user.Id;
-                    }
+                    var newItems = window.ToArray();
+                    logger.LogDebug("Playlist {PlaylistName} filtered to {FilteredCount} items from {TotalCount} total items",
+                        dto.Name, newItems.Length, allUserMedia.Length);
 
-                    // Check if we need to update the playlist due to public/private setting change
-                    // Use OpenAccess property instead of Shares.Any() as revealed by debugging
-                    var openAccessProperty = existingPlaylist.GetType().GetProperty("OpenAccess");
-                    bool isCurrentlyPublic = false;
-                    if (openAccessProperty != null)
-                    {
-                        isCurrentlyPublic = (bool)(openAccessProperty.GetValue(existingPlaylist) ?? false);
-                    }
-                    else
-                    {
-                        // Fallback to share manipulation check when OpenAccess property is not available
-                        isCurrentlyPublic = existingPlaylist.Shares?.Any() ?? false;
-                    }
+                    var newLinkedChildren = newItems
+                        .Where(itemId => mediaLookup.ContainsKey(itemId))
+                        .Select(itemId => new LinkedChild { ItemId = itemId, Path = mediaLookup[itemId].Path })
+                        .ToArray();
 
-                    var publicStatusChanged = isCurrentlyPublic != dto.Public;
-                    if (publicStatusChanged)
-                    {
-                        logger.LogDebug("Playlist public status changing from {OldPublic} to {NewPublic}", isCurrentlyPublic, dto.Public);
-                    }
+                    // Calculate playlist statistics from the same filtered list used for the actual playlist
+                    dto.ItemCount = newLinkedChildren.Length;
+                    dto.TotalRuntimeMinutes = RuntimeCalculator.CalculateTotalRuntimeMinutes(
+                        newLinkedChildren.Where(lc => lc.ItemId.HasValue).Select(lc => lc.ItemId!.Value).ToArray(),
+                        mediaLookup,
+                        logger);
+                    logger.LogDebug("Calculated playlist stats: {ItemCount} items, {TotalRuntime} minutes total playtime",
+                        dto.ItemCount, dto.TotalRuntimeMinutes);
 
-                    // Update the playlist if any changes are needed
-                    if (nameChanged || ownershipChanged || publicStatusChanged)
-                    {
-                        await existingPlaylist.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, cancellationToken);
-                        logger.LogDebug("Updated existing playlist: {PlaylistName}", existingPlaylist.Name);
-                    }
+                    // Try to find existing playlist by Jellyfin playlist ID first, then by current naming format, then by old format
+                    Playlist? existingPlaylist = null;
 
-                    // Update the playlist items (includes metadata refresh)
-                    await UpdatePlaylistPublicStatusAsync(existingPlaylist, dto.Public, newLinkedChildren, dto, cancellationToken);
-
-                    logger.LogDebug("Successfully updated existing playlist: {PlaylistName} with {ItemCount} items",
-                        existingPlaylist.Name, newLinkedChildren.Length);
-
-                    return (true, $"Updated playlist '{existingPlaylist.Name}' with {newLinkedChildren.Length} items", existingPlaylist.Id.ToString("N"));
-                }
-                else
-                {
-                    // Create new playlist
-                    logger.LogDebug("Creating new playlist: {PlaylistName}", smartPlaylistName);
-
-                    var newPlaylistId = await CreateNewPlaylistAsync(smartPlaylistName, user.Id, dto.Public, newLinkedChildren, dto, cancellationToken);
-
-                    // Check if playlist creation actually succeeded
-                    if (string.IsNullOrEmpty(newPlaylistId))
-                    {
-                        logger.LogError("Failed to create playlist '{PlaylistName}' - no valid playlist ID returned", smartPlaylistName);
-                        return (false, $"Failed to create playlist '{smartPlaylistName}' - the playlist could not be retrieved after creation", string.Empty);
-                    }
-
-                    // Update the DTO with the new Jellyfin playlist ID
-                    // For multi-user playlists, update the specific user's mapping
+                    // For multi-user playlists, find the JellyfinPlaylistId for this specific user
+                    string? jellyfinPlaylistIdForUser = null;
                     if (dto.UserPlaylists != null && dto.UserPlaylists.Count > 0)
                     {
                         var userMapping = dto.UserPlaylists.FirstOrDefault(m => string.Equals(m.UserId, user.Id.ToString("N"), StringComparison.OrdinalIgnoreCase));
-                        if (userMapping != null)
-                        {
-                            userMapping.JellyfinPlaylistId = newPlaylistId;
-                            logger.LogDebug("Updated UserPlaylistMapping for user {UserId} with JellyfinPlaylistId {JellyfinPlaylistId}", user.Id, newPlaylistId);
-                        }
-                        else
-                        {
-                            logger.LogWarning("User {UserId} not found in UserPlaylists for playlist {PlaylistName}, adding mapping", user.Id, dto.Name);
-                            dto.UserPlaylists.Add(new SmartPlaylistDto.UserPlaylistMapping
-                            {
-                                UserId = user.Id.ToString("N"),
-                                JellyfinPlaylistId = newPlaylistId
-                            });
-                        }
-                        // Update backwards compatibility field (first user's playlist)
-                        dto.JellyfinPlaylistId = dto.UserPlaylists[0].JellyfinPlaylistId;
+                        jellyfinPlaylistIdForUser = userMapping?.JellyfinPlaylistId;
                     }
                     else
                     {
-                        // Single-user playlist (backwards compatibility)
-                        // DEPRECATED: This is for backwards compatibility with old single-user playlists.
-                        // It is planned to be removed in version 10.12. Use UserPlaylists array instead.
-                        dto.JellyfinPlaylistId = newPlaylistId;
+                        // Fallback to top-level JellyfinPlaylistId (backwards compatibility)
+                        jellyfinPlaylistIdForUser = dto.JellyfinPlaylistId;
                     }
-                    dto.LastRefreshed = DateTime.UtcNow;
 
-                    // Save the DTO if a callback is provided
-                    if (saveCallback != null)
+                    logger.LogDebug("Looking for playlist: User={UserId}, JellyfinPlaylistId={JellyfinPlaylistId}",
+                        user.Id, jellyfinPlaylistIdForUser);
+
+                    // First try to find by Jellyfin playlist ID (most reliable)
+                    if (!string.IsNullOrEmpty(jellyfinPlaylistIdForUser) && Guid.TryParse(jellyfinPlaylistIdForUser, out var parsedJellyfinPlaylistId))
                     {
-                        try
+                        if (_libraryManager.GetItemById(parsedJellyfinPlaylistId) is Playlist playlistById)
                         {
-                            await saveCallback(dto);
-                            logger.LogDebug("Saved playlist DTO with new Jellyfin playlist ID {JellyfinPlaylistId} for playlist {PlaylistName}",
-                                newPlaylistId, dto.Name);
+                            existingPlaylist = playlistById;
+                            logger.LogDebug("Found existing playlist by Jellyfin playlist ID: {JellyfinPlaylistId} - {PlaylistName}",
+                                jellyfinPlaylistIdForUser, existingPlaylist.Name);
                         }
-                        catch (Exception saveEx)
+                        else
                         {
-                            logger.LogWarning(saveEx, "Failed to save playlist DTO for {PlaylistName}, but continuing with operation", dto.Name);
+                            logger.LogDebug("No playlist found by Jellyfin playlist ID: {JellyfinPlaylistId}", jellyfinPlaylistIdForUser);
                         }
                     }
 
-                    logger.LogDebug("Successfully created new playlist: {PlaylistName} with {ItemCount} items",
-                        smartPlaylistName, newLinkedChildren.Length);
+                    // Note: Legacy name-based fallback removed - all playlists should now have JellyfinPlaylistId
 
-                    return (true, $"Created playlist '{smartPlaylistName}' with {newLinkedChildren.Length} items", newPlaylistId);
+                    // Now that we've found the existing playlist (or not), apply the new naming format
+                    var smartPlaylistName = NameFormatter.FormatPlaylistName(dto.Name);
+
+                    if (existingPlaylist != null)
+                    {
+                        logger.LogDebug("Processing existing playlist: {PlaylistName} (ID: {PlaylistId})", existingPlaylist.Name, existingPlaylist.Id);
+
+                        // Check if the playlist name needs to be updated
+                        var currentName = existingPlaylist.Name;
+                        var expectedName = smartPlaylistName;
+                        var nameChanged = currentName != expectedName;
+
+                        if (nameChanged)
+                        {
+                            logger.LogDebug("Playlist name changing from '{OldName}' to '{NewName}'", currentName, expectedName);
+                            existingPlaylist.Name = expectedName;
+                        }
+
+                        // Check if ownership needs to be updated
+                        var ownershipChanged = existingPlaylist.OwnerUserId != user.Id;
+                        if (ownershipChanged)
+                        {
+                            logger.LogDebug("Playlist ownership changing from {OldOwner} to {NewOwner}", existingPlaylist.OwnerUserId, user.Id);
+                            existingPlaylist.OwnerUserId = user.Id;
+                        }
+
+                        // Check if we need to update the playlist due to public/private setting change
+                        // Use OpenAccess property instead of Shares.Any() as revealed by debugging
+                        var openAccessProperty = existingPlaylist.GetType().GetProperty("OpenAccess");
+                        bool isCurrentlyPublic = false;
+                        if (openAccessProperty != null)
+                        {
+                            isCurrentlyPublic = (bool)(openAccessProperty.GetValue(existingPlaylist) ?? false);
+                        }
+                        else
+                        {
+                            // Fallback to share manipulation check when OpenAccess property is not available
+                            isCurrentlyPublic = existingPlaylist.Shares?.Any() ?? false;
+                        }
+
+                        var publicStatusChanged = isCurrentlyPublic != dto.Public;
+                        if (publicStatusChanged)
+                        {
+                            logger.LogDebug("Playlist public status changing from {OldPublic} to {NewPublic}", isCurrentlyPublic, dto.Public);
+                        }
+
+                        // Update the playlist if any changes are needed
+                        if (nameChanged || ownershipChanged || publicStatusChanged)
+                        {
+                            await existingPlaylist.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, cancellationToken);
+                            logger.LogDebug("Updated existing playlist: {PlaylistName}", existingPlaylist.Name);
+                        }
+
+                        // Update the playlist items (includes metadata refresh)
+                        await UpdatePlaylistPublicStatusAsync(existingPlaylist, dto.Public, newLinkedChildren, dto, cancellationToken);
+
+                        logger.LogDebug("Successfully updated existing playlist: {PlaylistName} with {ItemCount} items",
+                            existingPlaylist.Name, newLinkedChildren.Length);
+
+                        return (true, $"Updated playlist '{existingPlaylist.Name}' with {newLinkedChildren.Length} items", existingPlaylist.Id.ToString("N"));
+                    }
+                    else
+                    {
+                        // Create new playlist
+                        logger.LogDebug("Creating new playlist: {PlaylistName}", smartPlaylistName);
+
+                        var newPlaylistId = await CreateNewPlaylistAsync(smartPlaylistName, user.Id, dto.Public, newLinkedChildren, dto, cancellationToken);
+
+                        // Check if playlist creation actually succeeded
+                        if (string.IsNullOrEmpty(newPlaylistId))
+                        {
+                            logger.LogError("Failed to create playlist '{PlaylistName}' - no valid playlist ID returned", smartPlaylistName);
+                            return (false, $"Failed to create playlist '{smartPlaylistName}' - the playlist could not be retrieved after creation", string.Empty);
+                        }
+
+                        // Update the DTO with the new Jellyfin playlist ID
+                        // For multi-user playlists, update the specific user's mapping
+                        if (dto.UserPlaylists != null && dto.UserPlaylists.Count > 0)
+                        {
+                            var userMapping = dto.UserPlaylists.FirstOrDefault(m => string.Equals(m.UserId, user.Id.ToString("N"), StringComparison.OrdinalIgnoreCase));
+                            if (userMapping != null)
+                            {
+                                userMapping.JellyfinPlaylistId = newPlaylistId;
+                                logger.LogDebug("Updated UserPlaylistMapping for user {UserId} with JellyfinPlaylistId {JellyfinPlaylistId}", user.Id, newPlaylistId);
+                            }
+                            else
+                            {
+                                logger.LogWarning("User {UserId} not found in UserPlaylists for playlist {PlaylistName}, adding mapping", user.Id, dto.Name);
+                                dto.UserPlaylists.Add(new SmartPlaylistDto.UserPlaylistMapping
+                                {
+                                    UserId = user.Id.ToString("N"),
+                                    JellyfinPlaylistId = newPlaylistId
+                                });
+                            }
+                            // Update backwards compatibility field (first user's playlist)
+                            dto.JellyfinPlaylistId = dto.UserPlaylists[0].JellyfinPlaylistId;
+                        }
+                        else
+                        {
+                            // Single-user playlist (backwards compatibility)
+                            // DEPRECATED: This is for backwards compatibility with old single-user playlists.
+                            // It is planned to be removed in version 10.12. Use UserPlaylists array instead.
+                            dto.JellyfinPlaylistId = newPlaylistId;
+                        }
+                        dto.LastRefreshed = DateTime.UtcNow;
+
+                        // Save the DTO if a callback is provided
+                        if (saveCallback != null)
+                        {
+                            try
+                            {
+                                await saveCallback(dto);
+                                logger.LogDebug("Saved playlist DTO with new Jellyfin playlist ID {JellyfinPlaylistId} for playlist {PlaylistName}",
+                                    newPlaylistId, dto.Name);
+                            }
+                            catch (Exception saveEx)
+                            {
+                                logger.LogWarning(saveEx, "Failed to save playlist DTO for {PlaylistName}, but continuing with operation", dto.Name);
+                            }
+                        }
+
+                        logger.LogDebug("Successfully created new playlist: {PlaylistName} with {ItemCount} items",
+                            smartPlaylistName, newLinkedChildren.Length);
+
+                        return (true, $"Created playlist '{smartPlaylistName}' with {newLinkedChildren.Length} items", newPlaylistId);
+                    }
+                }
+                finally
+                {
+                    if (shuffleLock != null)
+                    {
+                        await shuffleLock.DisposeAsync().ConfigureAwait(false);
+                    }
                 }
             }
             catch (Exception ex)
