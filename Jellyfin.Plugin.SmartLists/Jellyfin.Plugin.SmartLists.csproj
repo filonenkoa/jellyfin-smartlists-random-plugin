@@ -1,6 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <!-- NuGet audit: fail only on critical vulnerabilities.
+         SixLabors.ImageSharp 3.1.12 has 6 known GHSAs (4 high, 2 medium), all first
+         patched in 3.2.0, which requires a Six Labors license key at build time.
+         Owner decision 2026-12-04: keep 3.1.12, audit critical-only. -->
+    <NuGetAuditLevel>critical</NuGetAuditLevel>
     <TargetFramework>net9.0</TargetFramework>
     <AssemblyName>Jellyfin.Plugin.SmartListsRandom</AssemblyName>
     <RootNamespace>Jellyfin.Plugin.SmartLists</RootNamespace>
