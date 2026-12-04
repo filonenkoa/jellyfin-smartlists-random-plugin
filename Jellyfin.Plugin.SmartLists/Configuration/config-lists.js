@@ -260,6 +260,7 @@
                 });
                 // Only set Public for single-user playlists (multi-user playlists are always private)
                 playlistDto.Public = userIds.length === 1 ? isPublic : false;
+                playlistDto.ShuffleMode = SmartLists.getElementValue(page, '#playlistShuffleMode', 'None');
             }
 
             // Add similarity comparison fields if specified
@@ -611,6 +612,11 @@
                     console.warn('Max Playtime Minutes element not found when trying to populate edit form');
                 }
 
+                const shuffleModeElement = page.querySelector('#playlistShuffleMode');
+                if (shuffleModeElement) {
+                    shuffleModeElement.value = playlist.ShuffleMode || 'None';
+                }
+
                 // Set media types
                 // Set flag to skip change event handlers while we programmatically set checkbox states
                 page._skipMediaTypeChangeHandlers = true;
@@ -869,6 +875,11 @@
                 const maxPlayTimeMinutesElement = page.querySelector('#playlistMaxPlayTimeMinutes');
                 if (maxPlayTimeMinutesElement) {
                     maxPlayTimeMinutesElement.value = maxPlayTimeMinutesValue;
+                }
+
+                const shuffleModeElement = page.querySelector('#playlistShuffleMode');
+                if (shuffleModeElement) {
+                    shuffleModeElement.value = playlist.ShuffleMode || 'None';
                 }
 
                 // Store media types to set later (after all updates are complete)

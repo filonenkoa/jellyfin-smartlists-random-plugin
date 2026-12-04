@@ -152,6 +152,15 @@
                                 limit.</div>
                         </div>
 
+                        <div class="selectContainer playlist-only-field" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="selectLabel" for="playlistShuffleMode">Shuffle playback</label>
+                            <select id="playlistShuffleMode" is="emby-select" class="emby-select-withcolor emby-select">
+                                <option value="None">Normal order</option>
+                                <option value="RoundBased">Shuffle (no repeats)</option>
+                            </select>
+                            <div class="fieldDescription">Play items in random order. Each item plays once per round; when every item has been played or skipped, a new round starts with a fresh shuffle.</div>
+                        </div>
+
                         <div id="publicCheckboxContainer" class="checkboxList paperList playlist-only-field"
                             style="padding: 0.5em 1em; margin-bottom: 1em; margin-top: 1em;">
                             <label class="emby-checkbox-label">

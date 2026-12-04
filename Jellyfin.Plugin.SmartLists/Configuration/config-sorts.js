@@ -119,7 +119,7 @@
         if (!sortOrderContainer || !sortOrderSelect) return;
         
         // Hide Sort Order for Random and shuffle options (they don't use ordering)
-        const shuffleOptions = ['Random', 'Round Based Shuffle', 'Reshuffle On Open', 'Simple Random Next', 'NoOrder'];
+        const shuffleOptions = ['Random', 'NoOrder'];
         if (shuffleOptions.indexOf(sortByValue) !== -1) {
             sortOrderContainer.style.display = 'none';
         } else {
@@ -380,7 +380,7 @@
             if (!sortBySelect || !sortBySelect.value) return; // Skip if no sort by selected
 
             let sortBy = sortBySelect.value;
-            const shuffleOptions = ['Random', 'Round Based Shuffle', 'Reshuffle On Open', 'Simple Random Next', 'NoOrder'];
+            const shuffleOptions = ['Random', 'NoOrder'];
             const sortOrder = shuffleOptions.indexOf(sortBy) !== -1 ? 'Ascending' : (sortOrderSelect ? sortOrderSelect.value : 'Ascending');
 
             // Handle "Ignore Articles" checkbox - convert to "(Ignore Articles)" for backwards compatibility
