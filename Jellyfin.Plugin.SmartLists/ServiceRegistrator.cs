@@ -88,6 +88,7 @@ namespace Jellyfin.Plugin.SmartLists
             serviceCollection.AddHostedService<StorageMigrationHostedService>();
 
             serviceCollection.AddHostedService<AutoRefreshHostedService>();
+            serviceCollection.AddHostedService<ShufflePlaybackHostedService>();
             serviceCollection.AddScoped<IManualRefreshService, ManualRefreshService>();
 
             // Register Plugin Pages integration as a hosted service
