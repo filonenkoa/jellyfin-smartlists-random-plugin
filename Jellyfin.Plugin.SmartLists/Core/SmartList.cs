@@ -632,13 +632,35 @@ namespace Jellyfin.Plugin.SmartLists.Core
             }
         }
 
-        // Returns the ID's of the items, if order is provided the IDs are sorted.
+        /// <summary>
+        /// Returns the ID's of the items matching this list's rules.
+        /// If order is provided the IDs are sorted.
+        /// </summary>
+        /// <param name="items">The candidate items to filter.</param>
+        /// <param name="libraryManager">Library manager used for collection and user lookups.</param>
+        /// <param name="user">The user context used for rule evaluation.</param>
+        /// <param name="refreshCache">Shared refresh cache for the run.</param>
+        /// <param name="userDataManager">Optional user data manager for user-specific rules.</param>
+        /// <param name="logger">Optional logger.</param>
+        /// <param name="progressCallback">Optional callback reporting progress as (processed, total).</param>
+        /// <returns>The IDs of the matching items, in the configured order if any.</returns>
         public IEnumerable<Guid> FilterPlaylistItems(IEnumerable<BaseItem> items, ILibraryManager libraryManager,
             User user, RefreshQueueService.RefreshCache refreshCache, IUserDataManager? userDataManager = null, ILogger? logger = null, Action<int, int>? progressCallback = null)
             => TryFilterPlaylistItems(items, libraryManager, user, refreshCache, userDataManager, logger, progressCallback).Items;
 
-        // Same as FilterPlaylistItems, but also reports whether the evaluation succeeded,
-        // so callers can distinguish "nothing matched" from "evaluation failed".
+        /// <summary>
+        /// Same as <see cref="FilterPlaylistItems"/>, but also reports whether the evaluation succeeded,
+        /// so callers can distinguish "nothing matched" from "evaluation failed".
+        /// </summary>
+        /// <param name="items">The candidate items to filter.</param>
+        /// <param name="libraryManager">Library manager used for collection and user lookups.</param>
+        /// <param name="user">The user context used for rule evaluation.</param>
+        /// <param name="refreshCache">Shared refresh cache for the run.</param>
+        /// <param name="userDataManager">Optional user data manager for user-specific rules.</param>
+        /// <param name="logger">Optional logger.</param>
+        /// <param name="progressCallback">Optional callback reporting progress as (processed, total).</param>
+        /// <param name="applyGlobalLimits">When false, skips the global MaxItems/MaxPlayTimeMinutes limits so the full candidate set is returned (used by shuffle mode). Defaults to true.</param>
+        /// <returns>A <see cref="FilterPlaylistResult"/> carrying the evaluated item IDs and whether evaluation succeeded.</returns>
         public FilterPlaylistResult TryFilterPlaylistItems(IEnumerable<BaseItem> items, ILibraryManager libraryManager,
             User user, RefreshQueueService.RefreshCache refreshCache, IUserDataManager? userDataManager = null, ILogger? logger = null, Action<int, int>? progressCallback = null,
             bool applyGlobalLimits = true)
@@ -835,6 +857,7 @@ namespace Jellyfin.Plugin.SmartLists.Core
                     }
                     catch (Exception ex)
                     {
+                        // Chunk failures cannot occur on this path: the IncludeOnly block always returns before the chunk loop runs.
                         logger?.LogError(ex, "Error applying ordering and limits to IncludeOnly results. Returning unordered results.");
                         return FilterPlaylistResult.Ok(results.Select(x => x.Id));
                     }
@@ -1075,7 +1098,11 @@ namespace Jellyfin.Plugin.SmartLists.Core
                 catch (Exception ex)
                 {
                     logger?.LogError(ex, "Error applying ordering and limits to playlist '{PlaylistName}'. Returning unordered results.", Name);
-                    return FilterPlaylistResult.Ok(expandedResults.Select(x => x.Id));
+                    // Sorting/limit failures are not evaluation failures when the candidate set is valid,
+                    // but if any chunk failed the candidate set is partial - propagate the failure signal.
+                    return hadChunkFailure
+                        ? FilterPlaylistResult.Failed(expandedResults.Select(x => x.Id))
+                        : FilterPlaylistResult.Ok(expandedResults.Select(x => x.Id));
                 }
             }
             catch (Exception ex)
