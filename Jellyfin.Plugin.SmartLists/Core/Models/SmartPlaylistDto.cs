@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text.Json.Serialization;
+using Jellyfin.Plugin.SmartLists.Core.Enums;
 
 namespace Jellyfin.Plugin.SmartLists.Core.Models
 {
@@ -26,6 +27,14 @@ namespace Jellyfin.Plugin.SmartLists.Core.Models
         /// </summary>
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public List<UserPlaylistMapping>? UserPlaylists { get; set; }
+
+        /// <summary>
+        /// Shuffle playback mode for this playlist.
+        /// Set to RoundBased automatically when legacy shuffle sort options
+        /// are migrated during config load.
+        /// </summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public ShuffleMode ShuffleMode { get; set; } = ShuffleMode.None;
 
         /// <summary>
         /// Mapping between a user ID and their associated Jellyfin playlist ID

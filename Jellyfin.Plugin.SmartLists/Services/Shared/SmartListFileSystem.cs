@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Tasks;
+using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.SmartLists.Core.Enums;
 using Jellyfin.Plugin.SmartLists.Core.Models;
 using MediaBrowser.Controller;
@@ -84,6 +85,17 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
             WriteIndented = true,
             Converters = { new JsonStringEnumConverter() }
         };
+
+        /// <summary>
+        /// Legacy shuffle sort option names that are migrated to the
+        /// <see cref="SmartPlaylistDto.ShuffleMode"/> property on config load.
+        /// </summary>
+        private static readonly string[] LegacyShuffleSortNames =
+        [
+            "Round Based Shuffle",
+            "Reshuffle On Open",
+            "Simple Random Next"
+        ];
 
         private readonly string _legacyBasePath;
         private readonly ILogger<SmartListFileSystem>? _logger;
@@ -269,6 +281,9 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
 
             // Migrate legacy fields (e.g. IsPlayed -> PlaybackStatus)
             playlist.MigrateLegacyFields();
+
+            // Migrate legacy shuffle sort options to the ShuffleMode property
+            MigrateShuffleSortOptions(playlist, isPlaylist: true);
         }
 
         /// <summary>
@@ -288,7 +303,83 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
 
             // Migrate legacy fields (e.g. IsPlayed -> PlaybackStatus)
             collection.MigrateLegacyFields();
+
+            // Migrate legacy shuffle sort options (collections cannot shuffle, so they map to Random)
+            MigrateShuffleSortOptions(collection, isPlaylist: false);
         }
+
+        /// <summary>
+        /// Migrates legacy shuffle sort options to the <see cref="SmartPlaylistDto.ShuffleMode"/> property.
+        /// Runs on every config load and is idempotent: once legacy names are gone, nothing changes.
+        /// </summary>
+        /// <param name="list">The smart list to migrate.</param>
+        /// <param name="isPlaylist">True for playlists, false for collections.</param>
+        private static void MigrateShuffleSortOptions(SmartListDto list, bool isPlaylist)
+        {
+            var legacyShuffleFound = MigrateLegacyShuffleSorts(list.Order, isPlaylist);
+
+            if (isPlaylist && legacyShuffleFound && list is SmartPlaylistDto playlist && playlist.ShuffleMode == ShuffleMode.None)
+            {
+                playlist.ShuffleMode = ShuffleMode.RoundBased;
+            }
+        }
+
+        /// <summary>
+        /// Removes legacy shuffle entries from SortOptions and rewrites a legacy shuffle order name.
+        /// </summary>
+        /// <param name="order">The order configuration to migrate, or null.</param>
+        /// <param name="isPlaylist">True for playlists, false for collections.</param>
+        /// <returns>True if any legacy shuffle sort was found.</returns>
+        private static bool MigrateLegacyShuffleSorts(OrderDto? order, bool isPlaylist)
+        {
+            if (order == null)
+            {
+                return false;
+            }
+
+            var legacyShuffleFound = false;
+
+            if (order.SortOptions is { Count: > 0 })
+            {
+                var remaining = order.SortOptions
+                    .Where(sortOption => !IsLegacyShuffleSortName(sortOption.SortBy))
+                    .ToList();
+
+                if (remaining.Count < order.SortOptions.Count)
+                {
+                    legacyShuffleFound = true;
+
+                    // All sorts were legacy - ensure at least one sort remains
+                    if (remaining.Count == 0)
+                    {
+                        remaining.Add(new SortOption
+                        {
+                            SortBy = isPlaylist ? "Name" : "Random",
+                            SortOrder = SortOrder.Ascending
+                        });
+                    }
+
+                    order.SortOptions = remaining;
+                }
+            }
+
+            if (IsLegacyShuffleSortName(order.Name))
+            {
+                legacyShuffleFound = true;
+                order.Name = isPlaylist ? "Name Ascending" : "Random";
+            }
+
+            return legacyShuffleFound;
+        }
+
+        /// <summary>
+        /// Checks whether a sort name is one of the legacy shuffle sort options
+        /// (ordinal, case-insensitive match).
+        /// </summary>
+        /// <param name="sortBy">The sort name to check, or null.</param>
+        /// <returns>True if the name is a legacy shuffle sort option.</returns>
+        private static bool IsLegacyShuffleSortName(string? sortBy) =>
+            sortBy is not null && Array.Exists(LegacyShuffleSortNames, name => string.Equals(sortBy, name, StringComparison.OrdinalIgnoreCase));
 
         /// <summary>
         /// Tries to extract SmartListType from a JSON element.
