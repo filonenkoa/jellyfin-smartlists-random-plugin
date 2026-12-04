@@ -28,6 +28,7 @@ Before creating your first list, it's important to understand the differences be
 - **Multi-user support**: Playlists can be associated with one or more users. When multiple users are selected, a separate Jellyfin playlist is created for each user, allowing each user to have their own personalized version of the same smart playlist.
 - **User-specific data**: Each user's playlist is filtered based on their own playback data (watched status, favorites, play count, etc.), making it perfect for shared playlists that adapt to each user.
 - **Sorting**: Items can be sorted using multiple sorting levels (see [Sorting and Limits](sorting-and-limits.md))
+- **Shuffle playback**: Optionally play items in a round-based random order where each item plays once before any repeats
 - **Max Playtime**: Can set a maximum playtime limit
 - **Visibility**: Can be set as public (visible to all users) or private (visible only to the selected users)
 - **Use cases**: Personal music playlists, "Continue Watching" lists, workout mixes, family playlists that adapt to each member, etc.

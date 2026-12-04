@@ -41,6 +41,7 @@ nav:
     - User Selection: user-guide/user-selection.md
     - Fields and Operators: user-guide/fields-and-operators.md
     - Sorting and Limits: user-guide/sorting-and-limits.md
+    - Shuffle Playback: user-guide/shuffle.md
     - Auto-Refresh: user-guide/auto-refresh.md
     - Advanced Configuration: user-guide/advanced-configuration.md
   - Examples:

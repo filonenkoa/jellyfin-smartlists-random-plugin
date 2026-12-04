@@ -2,8 +2,8 @@
   {
     "guid": "7B3DBA52-2409-4C04-BF5A-29636F849C63",
     "name": "SmartListsRandom",
-    "description": "Create smart, rule-based playlists and collections in Jellyfin with advanced shuffle modes.",
-    "overview": "Create smart, rule-based playlists and collections that automatically update based on configurable rules. Features three shuffle modes: Round-Based (ensures each item plays once per round), Reshuffle on Open (reshuffles when playlist is accessed), and Simple Random Next (pure random selection). Works with all media types including movies, episodes, TV shows, and music.",
+    "description": "Create smart, rule-based playlists and collections in Jellyfin with real round-based shuffle playback.",
+    "overview": "Create smart, rule-based playlists and collections that automatically update based on configurable rules. Playlists can use round-based shuffle playback: every item plays once before any repeats, skipped items count as played, and a new round starts automatically when the list is exhausted. Works with all media types including movies, episodes, TV shows, and music.",
     "owner": "filonenkoa",
     "category": "Metadata",
     "imageUrl": "https://raw.githubusercontent.com/filonenkoa/jellyfin-smartlists-random-plugin/main/images/logo.jpg",

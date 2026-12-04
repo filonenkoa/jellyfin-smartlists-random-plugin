@@ -62,6 +62,9 @@ Sort by similarity score (highest first). Only available when using the "Similar
 ### Random
 Randomize the order of items. Each refresh generates a new random order.
 
+!!! note "Playback shuffle"
+    The **Random** sort randomizes the order once per refresh. For a shuffle bag that tracks played items and avoids repeats, see [Shuffle Playback](shuffle.md).
+
 ### Rule Block Order
 Preserves the natural grouping from OR blocks by keeping items from each block together.
 
