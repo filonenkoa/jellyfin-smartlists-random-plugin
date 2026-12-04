@@ -54,6 +54,16 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
         string GetLegacyPath(string fileName);
 
         /// <summary>
+        /// Gets the folder path for shuffle round state files (e.g., /smartlists/{guid}/shuffle/).
+        /// </summary>
+        string GetShuffleFolderPath(string smartListId);
+
+        /// <summary>
+        /// Gets the shuffle state file path for a user (e.g., /smartlists/{guid}/shuffle/{userId:N}.json).
+        /// </summary>
+        string GetShuffleStatePath(string smartListId, Guid userId);
+
+        /// <summary>
         /// Reads all smart list files and returns them grouped by type.
         /// </summary>
         Task<(SmartPlaylistDto[] Playlists, SmartCollectionDto[] Collections)> GetAllSmartListsAsync();
@@ -223,6 +233,23 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
             }
 
             return Path.Combine(_legacyBasePath, $"{fileName}.json");
+        }
+
+        /// <inheritdoc />
+        public string GetShuffleFolderPath(string smartListId)
+        {
+            return Path.Combine(GetSmartListFolderPath(smartListId), "shuffle");
+        }
+
+        /// <inheritdoc />
+        public string GetShuffleStatePath(string smartListId, Guid userId)
+        {
+            if (userId == Guid.Empty)
+            {
+                throw new ArgumentException("User ID cannot be empty", nameof(userId));
+            }
+
+            return Path.Combine(GetShuffleFolderPath(smartListId), $"{userId:N}.json");
         }
 
         /// <summary>
