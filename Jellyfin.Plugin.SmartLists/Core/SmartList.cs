@@ -635,6 +635,13 @@ namespace Jellyfin.Plugin.SmartLists.Core
         // Returns the ID's of the items, if order is provided the IDs are sorted.
         public IEnumerable<Guid> FilterPlaylistItems(IEnumerable<BaseItem> items, ILibraryManager libraryManager,
             User user, RefreshQueueService.RefreshCache refreshCache, IUserDataManager? userDataManager = null, ILogger? logger = null, Action<int, int>? progressCallback = null)
+            => TryFilterPlaylistItems(items, libraryManager, user, refreshCache, userDataManager, logger, progressCallback).Items;
+
+        // Same as FilterPlaylistItems, but also reports whether the evaluation succeeded,
+        // so callers can distinguish "nothing matched" from "evaluation failed".
+        public FilterPlaylistResult TryFilterPlaylistItems(IEnumerable<BaseItem> items, ILibraryManager libraryManager,
+            User user, RefreshQueueService.RefreshCache refreshCache, IUserDataManager? userDataManager = null, ILogger? logger = null, Action<int, int>? progressCallback = null,
+            bool applyGlobalLimits = true)
         {
             var stopwatch = Stopwatch.StartNew();
 
@@ -650,19 +657,7 @@ namespace Jellyfin.Plugin.SmartLists.Core
                 if (items == null)
                 {
                     logger?.LogWarning("FilterPlaylistItems called with null items collection for playlist '{PlaylistName}'", Name);
-                    return [];
-                }
-
-                if (libraryManager == null)
-                {
-                    logger?.LogError("FilterPlaylistItems called with null libraryManager for playlist '{PlaylistName}'", Name);
-                    return [];
-                }
-
-                if (user == null)
-                {
-                    logger?.LogError("FilterPlaylistItems called with null user for playlist '{PlaylistName}'", Name);
-                    return [];
+                    return FilterPlaylistResult.Failed();
                 }
 
                 // Materialize items once to avoid double enumeration (Count + ToArray later)
@@ -676,7 +671,19 @@ namespace Jellyfin.Plugin.SmartLists.Core
                 if (itemCount == 0)
                 {
                     logger?.LogDebug("No items to filter for playlist '{PlaylistName}'", Name);
-                    return [];
+                    return FilterPlaylistResult.Ok([]);
+                }
+
+                if (libraryManager == null)
+                {
+                    logger?.LogError("FilterPlaylistItems called with null libraryManager for playlist '{PlaylistName}'", Name);
+                    return FilterPlaylistResult.Failed();
+                }
+
+                if (user == null)
+                {
+                    logger?.LogError("FilterPlaylistItems called with null user for playlist '{PlaylistName}'", Name);
+                    return FilterPlaylistResult.Failed();
                 }
 
                 // Media type filtering is now handled at the API level in PlaylistService.GetAllUserMedia()
@@ -815,21 +822,21 @@ namespace Jellyfin.Plugin.SmartLists.Core
                         var orderedResults = ApplyMultipleOrders(results, user, userDataManager, logger, refreshCache);
 
                         // Apply limits (items and/or time)
-                        if (MaxItems > 0 || MaxPlayTimeMinutes > 0)
+                        if (applyGlobalLimits && (MaxItems > 0 || MaxPlayTimeMinutes > 0))
                         {
                             var limitedResults = ApplyLimits(orderedResults, libraryManager, user, userDataManager, refreshCache, logger);
                             logger?.LogDebug("Limited IncludeOnly results from {TotalCount} to {LimitedCount} items", results.Count, limitedResults.Count);
-                            return limitedResults.Select(x => x.Id);
+                            return FilterPlaylistResult.Ok(limitedResults.Select(x => x.Id));
                         }
                         else
                         {
-                            return orderedResults.Select(x => x.Id);
+                            return FilterPlaylistResult.Ok(orderedResults.Select(x => x.Id));
                         }
                     }
                     catch (Exception ex)
                     {
                         logger?.LogError(ex, "Error applying ordering and limits to IncludeOnly results. Returning unordered results.");
-                        return results.Select(x => x.Id);
+                        return FilterPlaylistResult.Ok(results.Select(x => x.Id));
                     }
                 }
 
@@ -844,13 +851,13 @@ namespace Jellyfin.Plugin.SmartLists.Core
                             if (targetUser == null)
                             {
                                 logger?.LogWarning("User with ID '{UserId}' not found for playlist '{PlaylistName}'. This playlist rule references a user that no longer exists. Skipping playlist processing.", userId, Name);
-                                return []; // Return empty results to avoid exception spam,
+                                return FilterPlaylistResult.Failed(); // Return empty results to avoid exception spam,
                             }
                         }
                         else
                         {
                             logger?.LogWarning("Invalid user ID format '{UserId}' for playlist '{PlaylistName}'. Skipping playlist processing.", userId, Name);
-                            return []; // Return empty results,
+                            return FilterPlaylistResult.Failed(); // Return empty results,
                         }
                     }
                 }
@@ -867,13 +874,13 @@ namespace Jellyfin.Plugin.SmartLists.Core
                 catch (Exception ex)
                 {
                     logger?.LogError(ex, "Failed to compile rules for playlist '{PlaylistName}'. Playlist will return no results.", Name);
-                    return [];
+                    return FilterPlaylistResult.Failed();
                 }
 
                 if (compiledRules == null)
                 {
                     logger?.LogError("Compiled rules is null for playlist '{PlaylistName}'. Playlist will return no results.", Name);
-                    return [];
+                    return FilterPlaylistResult.Failed();
                 }
 
                 // Check if there are any rules to evaluate (including skipped ones like SimilarTo and IncludeCollectionOnly and IncludePlaylistOnly)
@@ -937,6 +944,9 @@ namespace Jellyfin.Plugin.SmartLists.Core
                     logger?.LogDebug("Processing large library ({TotalItems} items) in chunks of {ChunkSize}", totalItems, chunkSize);
                 }
 
+                // Tracks whether any chunk failed evaluation; partial results must be flagged as unsuccessful
+                var hadChunkFailure = false;
+
                 for (int chunkStart = 0; chunkStart < totalItems; chunkStart += chunkSize)
                 {
                     try
@@ -971,12 +981,13 @@ namespace Jellyfin.Plugin.SmartLists.Core
                     catch (InvalidOperationException ex) when (ex.Message.Contains("User with ID") && ex.Message.Contains("not found"))
                     {
                         logger?.LogWarning(ex, "Playlist '{PlaylistName}' references a user that no longer exists. Stopping playlist processing.", Name);
-                        return [];
+                        return FilterPlaylistResult.Failed(results.Select(x => x.Id));
                     }
                     catch (Exception ex)
                     {
                         logger?.LogError(ex, "Error processing chunk {ChunkStart}-{ChunkEnd} for playlist '{PlaylistName}'. Skipping this chunk.",
                             chunkStart, Math.Min(chunkStart + chunkSize, totalItems), Name);
+                        hadChunkFailure = true;
                         // Continue with next chunk
                     }
                 }
@@ -1026,7 +1037,7 @@ namespace Jellyfin.Plugin.SmartLists.Core
                     var orderedResults = ApplyMultipleOrders(expandedResults, user, userDataManager, logger, refreshCache);
 
                     // Apply limits (items and/or time)
-                    if (MaxItems > 0 || MaxPlayTimeMinutes > 0)
+                    if (applyGlobalLimits && (MaxItems > 0 || MaxPlayTimeMinutes > 0))
                     {
                         var limitedResults = ApplyLimits(orderedResults, libraryManager, user, userDataManager, refreshCache, logger);
 
@@ -1042,7 +1053,9 @@ namespace Jellyfin.Plugin.SmartLists.Core
                                 Name, limitedResults.Count, orderedResults.Count());
                         }
 
-                        return limitedResults.Select(x => x.Id);
+                        return hadChunkFailure
+                            ? FilterPlaylistResult.Failed(limitedResults.Select(x => x.Id))
+                            : FilterPlaylistResult.Ok(limitedResults.Select(x => x.Id));
                     }
                     else
                     {
@@ -1054,13 +1067,15 @@ namespace Jellyfin.Plugin.SmartLists.Core
                                 Name, orderedResults.Count());
                         }
 
-                        return orderedResults.Select(x => x.Id);
+                        return hadChunkFailure
+                            ? FilterPlaylistResult.Failed(orderedResults.Select(x => x.Id))
+                            : FilterPlaylistResult.Ok(orderedResults.Select(x => x.Id));
                     }
                 }
                 catch (Exception ex)
                 {
                     logger?.LogError(ex, "Error applying ordering and limits to playlist '{PlaylistName}'. Returning unordered results.", Name);
-                    return expandedResults.Select(x => x.Id);
+                    return FilterPlaylistResult.Ok(expandedResults.Select(x => x.Id));
                 }
             }
             catch (Exception ex)
@@ -1068,7 +1083,7 @@ namespace Jellyfin.Plugin.SmartLists.Core
                 stopwatch.Stop();
                 logger?.LogError(ex, "Critical error in FilterPlaylistItems for playlist '{PlaylistName}' after {ElapsedTime}ms. Returning empty results.",
                     Name, stopwatch.ElapsedMilliseconds);
-                return [];
+                return FilterPlaylistResult.Failed();
             }
         }
 
