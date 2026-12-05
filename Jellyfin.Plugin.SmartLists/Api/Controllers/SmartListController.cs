@@ -3581,6 +3581,7 @@ namespace Jellyfin.Plugin.SmartLists.Api.Controllers
             }
 
             playlist.Type = Core.Enums.SmartListType.Playlist;
+            SmartListFileSystem.ApplyPostProcessing(playlist);
 
             // Validate and reassign user references
             var (validationSuccess, validationMessage) = await ValidateAndReassignPlaylistUsersAsync(playlist);
@@ -3642,6 +3643,7 @@ namespace Jellyfin.Plugin.SmartLists.Api.Controllers
             }
 
             collection.Type = Core.Enums.SmartListType.Collection;
+            SmartListFileSystem.ApplyPostProcessing(collection);
 
             // Validate and reassign user references
             var (validationSuccess, validationMessage) = await ValidateAndReassignCollectionUserAsync(collection);

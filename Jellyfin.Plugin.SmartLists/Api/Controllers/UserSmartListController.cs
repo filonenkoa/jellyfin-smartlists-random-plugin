@@ -1139,13 +1139,20 @@ namespace Jellyfin.Plugin.SmartLists.Api.Controllers
                     }
 
                     // Normal playlist update - Convert to SmartPlaylistDto
-                    var playlistDto = list as SmartPlaylistDto ?? DtoMapper.ToPlaylistDto(list);
+                    var typedPlaylist = list as SmartPlaylistDto;
+                    var playlistDto = typedPlaylist ?? DtoMapper.ToPlaylistDto(list);
 
                     // Preserve the original filename, user ownership, and type
                     playlistDto.FileName = existingPlaylist.FileName;
                     playlistDto.UserId = existingPlaylist.UserId;
                     playlistDto.UserPlaylists = existingPlaylist.UserPlaylists;
                     playlistDto.Type = Core.Enums.SmartListType.Playlist;
+
+                    // The non-polymorphic fallback cannot express shuffle mode, so keep the persisted mode.
+                    if (typedPlaylist is null)
+                    {
+                        playlistDto.ShuffleMode = existingPlaylist.ShuffleMode;
+                    }
                     
                     // Preserve original creation timestamp
                     if (existingPlaylist.DateCreated.HasValue)

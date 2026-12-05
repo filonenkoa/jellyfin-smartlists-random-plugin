@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Jellyfin.Plugin.SmartLists.Core.Enums;
 using Jellyfin.Plugin.SmartLists.Core.Models;
 
 namespace Jellyfin.Plugin.SmartLists.Utilities
@@ -68,7 +69,8 @@ namespace Jellyfin.Plugin.SmartLists.Utilities
                 // Playlist-specific (initialize to defaults)
                 JellyfinPlaylistId = null,
                 Public = false,
-                UserPlaylists = null
+                UserPlaylists = null,
+                ShuffleMode = source is SmartPlaylistDto typedSource ? typedSource.ShuffleMode : ShuffleMode.None
             };
             
             return target;
