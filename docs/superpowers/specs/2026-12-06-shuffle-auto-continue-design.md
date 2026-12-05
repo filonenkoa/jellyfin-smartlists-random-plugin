@@ -109,8 +109,9 @@ mid-item stop.
 | 7.8 | Dedup ledger keyed by `(sessionId, playlistId)`, reset when the round number changes | One item per session per round, and a new round legitimately re-pushes everything |
 | 7.9 | Filter against the ids **ahead** of the current item in the session queue, not the whole reported queue | The reported queue still lists items that already played; filtering on it would silence the round boundary, which is exactly the moment the feature exists for |
 | 7.10 | Skip push when: option off, SyncPlay group, `!SupportsMediaControl`, session user unmapped, batch is a single `Episode`, batch empty | Each maps to a concrete failure in section 2 |
-| 7.11 | Record pushed ids only after a successful send | A failed send gets another chance on the next event |
+| 7.11 | Record pushed ids only when the send reports delivery | A `SendPlayCommand` to a session with no connected controller returns success and sends nothing; recording those ids would lose the batch for the rest of the round |
 | 7.12 | All push errors caught and logged at `Warning`; consumption unaffected | Push is a bonus, not part of round integrity |
+| 7.13 | The pusher serializes per ledger key and merges instead of overwriting | Session events arrive fire-and-forget; two overlapping calls would otherwise send the same batch twice and forget the loser's ids |
 
 ## 8. Architecture
 
@@ -172,7 +173,9 @@ public sealed record ShuffleSessionFacts(
 // Services/Playlists/IPlayCommandSender.cs
 public interface IPlayCommandSender
 {
-    Task SendAsync(string sessionId, IReadOnlyList<Guid> itemIds, PlayCommand command, CancellationToken cancellationToken);
+    // Returns true when the command reached at least one connected controller.
+    // false means nothing was queued, so the caller must not record the ids as pushed.
+    Task<bool> SendAsync(string sessionId, IReadOnlyList<Guid> itemIds, PlayCommand command, CancellationToken cancellationToken);
 }
 
 // Services/Playlists/ShuffleQueuePusher.cs
@@ -217,8 +220,10 @@ resolves to an `Episode` is dropped, because the pusher - not the planner - owns
 
 `ShuffleQueuePusher` holds `ConcurrentDictionary<string, LedgerEntry>` keyed by `{sessionId:N}:{playlistId:N}`,
 where `LedgerEntry` is `(int RoundNumber, HashSet<Guid> Pushed, DateTime LastUsedUtc)`. A lookup with a
-different `RoundNumber` replaces the entry with an empty set. On successful send, the batch ids are added.
-When the dictionary exceeds 100 entries, the least recently used are removed.
+different `RoundNumber` replaces the entry with an empty set. On a send that reported delivery, the batch ids
+are merged into the set (never overwritten, so an overlapping call cannot lose ids). Each key is serialized
+with its own `SemaphoreSlim` held across ledger read, planning, send, and merge, because session events arrive
+fire-and-forget. When the dictionary exceeds 100 entries, the least recently used are removed.
 
 ### 8.5 Hosted service flow
 
@@ -251,7 +256,7 @@ the non-polymorphic DTO.
 |---|---|
 | Queue already ended, last item played to completion | Push restarts web playback (fullscreen) - intended |
 | Stop in the middle of the last queue item | No push, silence; item still consumed |
-| Session with no connected controller | `SendPlayCommand` no-ops, ids are not recorded, next event retries |
+| Session with no connected controller | `SendPlayCommand` sends nothing and returns success, so the sender reports `false`, nothing is recorded, and the next event retries |
 | `MaxItems` smaller than the round | Batch = current window; new items arrive as the window slides |
 | Empty window (rules matched nothing) | No push, silence |
 | Two devices of the same user | Each session has its own ledger; both may receive the same item - allowed, they are different queues |
