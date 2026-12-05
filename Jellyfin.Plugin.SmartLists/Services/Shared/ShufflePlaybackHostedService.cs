@@ -123,10 +123,22 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
                             continue;
                         }
 
-                        var consumed = await shuffleService.ConsumeAsync(dto, user, e.Item.Id, _cts.Token).ConfigureAwait(false);
-                        if (consumed)
+                        try
                         {
-                            _logger.LogDebug("Consumed shuffle item {ItemId} from playlist '{PlaylistName}' for user {UserId}.", e.Item.Id, dto.Name, user.Id);
+                            var consumed = await shuffleService.ConsumeAsync(dto, user, e.Item.Id, _cts.Token).ConfigureAwait(false);
+                            if (consumed)
+                            {
+                                _logger.LogDebug("Consumed shuffle item {ItemId} from playlist '{PlaylistName}' for user {UserId}.", e.Item.Id, dto.Name, user.Id);
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            // Server shutdown or cancellation: let the outer handler deal with it.
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex, "Failed to consume shuffle item {ItemId} from playlist '{PlaylistName}' for user {UserId}; continuing with the remaining playlists.", e.Item.Id, dto.Name, user.Id);
                         }
                     }
                 }

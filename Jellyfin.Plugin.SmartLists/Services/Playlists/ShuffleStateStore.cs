@@ -65,9 +65,10 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
 
                 return state;
             }
-            catch (Exception ex) when (ex is JsonException or NotSupportedException or FileNotFoundException or DirectoryNotFoundException)
+            catch (Exception ex) when (ex is JsonException or NotSupportedException or UnauthorizedAccessException or IOException)
             {
-                // Corrupt or unreadable state must never throw; treat it as missing so a fresh round can start
+                // Corrupt or unreadable state must never throw; treat it as missing so a fresh round can start.
+                // IOException also covers FileNotFoundException and DirectoryNotFoundException.
                 _logger?.LogWarning(ex, "Failed to load shuffle state for playlist {PlaylistId}, user {UserId}", playlistId, userId);
                 return null;
             }
@@ -102,8 +103,17 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
 
                 if (File.Exists(path))
                 {
-                    // Replace is atomic on the same volume
-                    File.Replace(tempPath, path, null);
+                    try
+                    {
+                        // Replace is atomic on the same volume
+                        File.Replace(tempPath, path, null);
+                    }
+                    catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                    {
+                        // A concurrent ClearAsync can delete the destination between Exists and
+                        // Replace; fall back to a move that tolerates a missing destination.
+                        File.Move(tempPath, path, overwrite: true);
+                    }
                 }
                 else
                 {
@@ -150,6 +160,12 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
                 if (Directory.Exists(folderPath))
                 {
                     foreach (var file in Directory.GetFiles(folderPath, "*.json"))
+                    {
+                        FileSystemHelper.SafeDeleteFile(file, _logger);
+                    }
+
+                    // Sweep leftover temp files from interrupted writes.
+                    foreach (var file in Directory.GetFiles(folderPath, "*.tmp"))
                     {
                         FileSystemHelper.SafeDeleteFile(file, _logger);
                     }
