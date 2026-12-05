@@ -70,7 +70,8 @@ namespace Jellyfin.Plugin.SmartLists.Utilities
                 JellyfinPlaylistId = null,
                 Public = false,
                 UserPlaylists = null,
-                ShuffleMode = source is SmartPlaylistDto typedSource ? typedSource.ShuffleMode : ShuffleMode.None
+                ShuffleMode = source is SmartPlaylistDto typedSource ? typedSource.ShuffleMode : ShuffleMode.None,
+                ShuffleAutoContinue = source is SmartPlaylistDto autoContinueSource ? autoContinueSource.ShuffleAutoContinue : true
             };
             
             return target;

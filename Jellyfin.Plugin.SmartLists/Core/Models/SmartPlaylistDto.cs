@@ -37,6 +37,12 @@ namespace Jellyfin.Plugin.SmartLists.Core.Models
         public ShuffleMode ShuffleMode { get; set; } = ShuffleMode.None;
 
         /// <summary>
+        /// When true (the default), playback continues automatically into the next
+        /// unplayed round item once an item finishes on a controllable session.
+        /// </summary>
+        public bool ShuffleAutoContinue { get; set; } = true;
+
+        /// <summary>
         /// Mapping between a user ID and their associated Jellyfin playlist ID
         /// </summary>
         [Serializable]

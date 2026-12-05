@@ -21,4 +21,15 @@ public class DtoMapperTests
 
         Assert.Equal(ShuffleMode.RoundBased, mapped.ShuffleMode);
     }
+
+    [Fact]
+    public void ToPlaylistDto_PreservesShuffleAutoContinue()
+    {
+        var source = new SmartPlaylistDto { Name = "a", ShuffleAutoContinue = false };
+        var target = DtoMapper.ToPlaylistDto(source);
+        Assert.False(target.ShuffleAutoContinue);
+
+        var fromCollection = DtoMapper.ToPlaylistDto(new SmartCollectionDto { Name = "b" });
+        Assert.True(fromCollection.ShuffleAutoContinue);
+    }
 }

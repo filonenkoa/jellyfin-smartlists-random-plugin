@@ -91,6 +91,30 @@ public class SmartListDtoSerializationTests
     }
 
     [Fact]
+    public void PlaylistSerialization_WritesShuffleAutoContinue()
+    {
+        var dto = new SmartPlaylistDto { Name = "x", ShuffleMode = ShuffleMode.RoundBased, ShuffleAutoContinue = false };
+
+        var json = JsonSerializer.Serialize(dto, CreateJellyfinLikeOptions());
+
+        Assert.Contains("\"ShuffleAutoContinue\":false", json);
+    }
+
+    [Fact]
+    public void PlaylistSerialization_MissingShuffleAutoContinue_DefaultsToTrue()
+    {
+        // Lists saved before the flag existed must load as enabled.
+        const string Legacy = """
+            {"Type":"Playlist","Name":"old","ShuffleMode":"RoundBased"}
+            """;
+
+        var dto = JsonSerializer.Deserialize<SmartPlaylistDto>(Legacy, CreateJellyfinLikeOptions());
+
+        Assert.NotNull(dto);
+        Assert.True(dto.ShuffleAutoContinue);
+    }
+
+    [Fact]
     public void DeserializeStoredFile_WithLegacyTypeMember_StillWorks()
     {
         // Store files written by earlier versions contain a "Type" member. Stores always

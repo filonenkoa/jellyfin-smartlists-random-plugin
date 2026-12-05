@@ -1148,10 +1148,11 @@ namespace Jellyfin.Plugin.SmartLists.Api.Controllers
                     playlistDto.UserPlaylists = existingPlaylist.UserPlaylists;
                     playlistDto.Type = Core.Enums.SmartListType.Playlist;
 
-                    // The non-polymorphic fallback cannot express shuffle mode, so keep the persisted mode.
+                    // The non-polymorphic fallback cannot express shuffle mode or auto-continue, so keep the persisted values.
                     if (typedPlaylist is null)
                     {
                         playlistDto.ShuffleMode = existingPlaylist.ShuffleMode;
+                        playlistDto.ShuffleAutoContinue = existingPlaylist.ShuffleAutoContinue;
                     }
                     
                     // Preserve original creation timestamp
