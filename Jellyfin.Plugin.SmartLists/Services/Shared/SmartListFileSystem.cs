@@ -341,25 +341,60 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
 
             if (order.SortOptions is { Count: > 0 })
             {
-                var remaining = order.SortOptions
-                    .Where(sortOption => !IsLegacyShuffleSortName(sortOption.SortBy))
-                    .ToList();
-
-                if (remaining.Count < order.SortOptions.Count)
+                if (isPlaylist)
                 {
-                    legacyShuffleFound = true;
+                    var remaining = order.SortOptions
+                        .Where(sortOption => !IsLegacyShuffleSortName(sortOption.SortBy))
+                        .ToList();
 
-                    // All sorts were legacy - ensure at least one sort remains
-                    if (remaining.Count == 0)
+                    if (remaining.Count < order.SortOptions.Count)
                     {
-                        remaining.Add(new SortOption
+                        legacyShuffleFound = true;
+
+                        // All sorts were legacy - ensure at least one sort remains
+                        if (remaining.Count == 0)
                         {
-                            SortBy = isPlaylist ? "Name" : "Random",
-                            SortOrder = SortOrder.Ascending
-                        });
+                            remaining.Add(new SortOption
+                            {
+                                SortBy = "Name",
+                                SortOrder = SortOrder.Ascending
+                            });
+                        }
+
+                        order.SortOptions = remaining;
+                    }
+                }
+                else
+                {
+                    // Collections cannot shuffle: replace the first legacy entry in place with
+                    // Random, drop any further legacy entries, and keep the other sorts in order.
+                    var migrated = new List<SortOption>();
+                    var randomAdded = false;
+                    foreach (var sortOption in order.SortOptions)
+                    {
+                        if (IsLegacyShuffleSortName(sortOption.SortBy))
+                        {
+                            legacyShuffleFound = true;
+                            if (!randomAdded)
+                            {
+                                migrated.Add(new SortOption
+                                {
+                                    SortBy = "Random",
+                                    SortOrder = SortOrder.Ascending
+                                });
+                                randomAdded = true;
+                            }
+
+                            continue;
+                        }
+
+                        migrated.Add(sortOption);
                     }
 
-                    order.SortOptions = remaining;
+                    if (legacyShuffleFound)
+                    {
+                        order.SortOptions = migrated;
+                    }
                 }
             }
 
