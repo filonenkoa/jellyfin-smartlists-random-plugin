@@ -18,8 +18,12 @@ namespace Jellyfin.Plugin.SmartLists.Core.Models
     public abstract class SmartListDto
     {
         /// <summary>
-        /// Type discriminator - determines if this is a Playlist or Collection
+        /// Type discriminator - determines if this is a Playlist or Collection.
+        /// Serialized as the polymorphic type discriminator ("Type") declared on this class,
+        /// so the CLR property itself must not be written: .NET 10 System.Text.Json rejects a
+        /// polymorphic type whose discriminator name also matches a serialized property.
         /// </summary>
+        [JsonIgnore]
         public SmartListType Type { get; set; }
 
         // Core identification
