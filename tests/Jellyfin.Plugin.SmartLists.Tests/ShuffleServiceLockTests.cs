@@ -14,7 +14,8 @@ public class ShuffleServiceLockTests
         {
             var fs = new TestSmartListFileSystem(dir);
             var store = new ShuffleStateStore(fs, NullLogger<ShuffleStateStore>.Instance);
-            using var service = new ShuffleService(fs, store, null!, NullLogger<ShuffleService>.Instance);
+            var playlistStore = new PlaylistStore(fs, NullLogger<PlaylistStore>.Instance);
+            using var service = new ShuffleService(fs, store, playlistStore, null!, NullLogger<ShuffleService>.Instance);
             var playlistId = Guid.NewGuid();
             var userId = Guid.NewGuid();
 

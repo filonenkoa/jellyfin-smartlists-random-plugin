@@ -37,6 +37,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
     {
         private readonly ISmartListFileSystem _fileSystem;
         private readonly ShuffleStateStore _stateStore;
+        private readonly PlaylistStore _playlistStore;
         private readonly ILibraryManager _libraryManager;
         private readonly ILogger<ShuffleService> _logger;
         private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new();
@@ -46,16 +47,19 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
         /// </summary>
         /// <param name="fileSystem">The file system used to resolve shuffle state paths.</param>
         /// <param name="stateStore">The store used to persist shuffle state.</param>
+        /// <param name="playlistStore">The store used to reload the current playlist configuration under the lock.</param>
         /// <param name="libraryManager">The Jellyfin library manager used to resolve playlists and items.</param>
         /// <param name="logger">Logger for diagnostics.</param>
         public ShuffleService(
             ISmartListFileSystem fileSystem,
             ShuffleStateStore stateStore,
+            PlaylistStore playlistStore,
             ILibraryManager libraryManager,
             ILogger<ShuffleService> logger)
         {
             _fileSystem = fileSystem;
             _stateStore = stateStore;
+            _playlistStore = playlistStore;
             _libraryManager = libraryManager;
             _logger = logger;
         }
@@ -179,6 +183,22 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
 
             await using var lease = await AcquireLockAsync(playlistId, user.Id, cancellationToken).ConfigureAwait(false);
 
+            // Re-read the persisted configuration under the lock. The caller's snapshot may
+            // predate a shuffle-off refresh that has since rewritten the playlist with the
+            // normal order, so it must not drive this rewrite.
+            var currentDto = await _playlistStore.GetByIdAsync(playlistId).ConfigureAwait(false);
+            if (currentDto is null)
+            {
+                _logger.LogDebug("Playlist {PlaylistId} no longer exists; nothing to consume.", playlistId);
+                return false;
+            }
+
+            if (currentDto.ShuffleMode != ShuffleMode.RoundBased)
+            {
+                _logger.LogDebug("Shuffle was disabled for playlist {PlaylistId} since the playback stop was queued; nothing to consume.", playlistId);
+                return false;
+            }
+
             var state = await _stateStore.LoadAsync(playlistId, user.Id, cancellationToken).ConfigureAwait(false);
             if (state is null)
             {
@@ -199,17 +219,17 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
 
             await _stateStore.SaveAsync(state, cancellationToken).ConfigureAwait(false);
 
-            var window = ShuffleRoundEngine.BuildWindow(state, dto.MaxItems ?? 0, dto.MaxPlayTimeMinutes ?? 0);
+            var window = ShuffleRoundEngine.BuildWindow(state, currentDto.MaxItems ?? 0, currentDto.MaxPlayTimeMinutes ?? 0);
 
             // Resolve the Jellyfin playlist for this user. Multi-user playlists map one Jellyfin
             // playlist per user; a missing mapping must never fall back to another user's playlist.
             string? jellyfinPlaylistId;
-            if (dto.UserPlaylists is { Count: > 0 })
+            if (currentDto.UserPlaylists is { Count: > 0 })
             {
-                var mapping = dto.UserPlaylists.FirstOrDefault(m => Guid.TryParse(m.UserId, out var mappedUserId) && mappedUserId == user.Id);
+                var mapping = currentDto.UserPlaylists.FirstOrDefault(m => Guid.TryParse(m.UserId, out var mappedUserId) && mappedUserId == user.Id);
                 if (mapping is null)
                 {
-                    _logger.LogWarning("User {UserId} has no Jellyfin playlist mapping for '{PlaylistName}'; shuffle state was updated but the playlist was not rewritten.", user.Id, dto.Name);
+                    _logger.LogWarning("User {UserId} has no Jellyfin playlist mapping for '{PlaylistName}'; shuffle state was updated but the playlist was not rewritten.", user.Id, currentDto.Name);
                     return true;
                 }
 
@@ -217,19 +237,19 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
             }
             else
             {
-                jellyfinPlaylistId = dto.JellyfinPlaylistId;
+                jellyfinPlaylistId = currentDto.JellyfinPlaylistId;
             }
 
             if (!Guid.TryParse(jellyfinPlaylistId, out var jellyfinPlaylistItemId) || jellyfinPlaylistItemId == Guid.Empty)
             {
-                _logger.LogWarning("No valid Jellyfin playlist identifier for '{PlaylistName}'; shuffle state was updated but the playlist was not rewritten.", dto.Name);
+                _logger.LogWarning("No valid Jellyfin playlist identifier for '{PlaylistName}'; shuffle state was updated but the playlist was not rewritten.", currentDto.Name);
                 return true;
             }
 
             var playlist = _libraryManager.GetItemById(jellyfinPlaylistItemId) as Playlist;
             if (playlist is null)
             {
-                _logger.LogWarning("Jellyfin playlist {JellyfinPlaylistId} for '{PlaylistName}' was not found; shuffle state was updated but the playlist was not rewritten.", jellyfinPlaylistItemId, dto.Name);
+                _logger.LogWarning("Jellyfin playlist {JellyfinPlaylistId} for '{PlaylistName}' was not found; shuffle state was updated but the playlist was not rewritten.", jellyfinPlaylistItemId, currentDto.Name);
                 return true;
             }
 
