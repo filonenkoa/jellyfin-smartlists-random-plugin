@@ -37,6 +37,16 @@ namespace Jellyfin.Plugin.SmartLists
             serviceCollection.AddSingleton<ShuffleStateStore>();
             serviceCollection.AddSingleton<ShuffleService>();
 
+            // Register the shuffle queue pusher (singleton: its per-session ledger is instance state)
+            serviceCollection.AddSingleton<ShuffleQueuePusher>(sp =>
+            {
+                var libraryManager = sp.GetRequiredService<MediaBrowser.Controller.Library.ILibraryManager>();
+                return new ShuffleQueuePusher(
+                    new SessionPlayCommandSender(sp.GetRequiredService<MediaBrowser.Controller.Session.ISessionManager>()),
+                    itemId => libraryManager.GetItemById(itemId) is MediaBrowser.Controller.Entities.TV.Episode,
+                    sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<ShuffleQueuePusher>>());
+            });
+
             // Register playlist and collection services
             serviceCollection.AddSingleton<PlaylistService>();
             serviceCollection.AddSingleton<CollectionService>();
