@@ -143,6 +143,46 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
         }
 
         /// <summary>
+        /// Reads the upcoming items of the current shuffle round without changing any state.
+        /// The (playlist, user) lock is acquired internally so the read cannot observe a
+        /// half-written save.
+        /// </summary>
+        /// <param name="dto">The smart playlist configuration.</param>
+        /// <param name="user">The user whose shuffle state is read.</param>
+        /// <param name="cancellationToken">Cancellation token.</param>
+        /// <returns>
+        /// The round number and the visible window of unplayed items, in round order.
+        /// An invalid playlist identifier, an empty user identifier or missing state yield
+        /// round zero with no items.
+        /// </returns>
+        public async Task<ShuffleUpcoming> GetUpcomingAsync(SmartPlaylistDto dto, User user, CancellationToken cancellationToken)
+        {
+            if (!Guid.TryParse(dto.Id, out var playlistId) || playlistId == Guid.Empty)
+            {
+                _logger.LogError("Cannot read upcoming shuffle items for playlist '{PlaylistName}': invalid playlist identifier.", dto.Name);
+                return new ShuffleUpcoming(0, Array.Empty<Guid>());
+            }
+
+            if (user is null || user.Id == Guid.Empty)
+            {
+                _logger.LogError("Cannot read upcoming shuffle items for playlist '{PlaylistName}': user identifier is empty.", dto.Name);
+                return new ShuffleUpcoming(0, Array.Empty<Guid>());
+            }
+
+            await using var lease = await AcquireLockAsync(playlistId, user.Id, cancellationToken).ConfigureAwait(false);
+
+            var state = await _stateStore.LoadAsync(playlistId, user.Id, cancellationToken).ConfigureAwait(false);
+            if (state is null)
+            {
+                return new ShuffleUpcoming(0, Array.Empty<Guid>());
+            }
+
+            return new ShuffleUpcoming(
+                state.RoundNumber,
+                ShuffleRoundEngine.BuildWindow(state, dto.MaxItems ?? 0, dto.MaxPlayTimeMinutes ?? 0));
+        }
+
+        /// <summary>
         /// Consumes an item from the shuffle round for a user, persists the updated state,
         /// and rewrites the user's Jellyfin playlist with the new visible window. The
         /// (playlist, user) lock is acquired internally and held across the state update and
@@ -153,32 +193,34 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
         /// <param name="itemId">The identifier of the item that was played or skipped.</param>
         /// <param name="cancellationToken">Cancellation token.</param>
         /// <returns>
-        /// true if the item was consumed - the playlist rewrite may still be skipped when the
-        /// Jellyfin playlist is missing or the update fails, because the state is already
-        /// updated; false when nothing was consumed.
+        /// Whether the item was consumed, together with the round number and the visible window
+        /// after the consume. The playlist rewrite may still be skipped when the Jellyfin
+        /// playlist is missing or the update fails, because the state is already updated;
+        /// those paths still report the consumed round. Early returns and unrecognised items
+        /// report <c>false</c>.
         /// </returns>
-        public async Task<bool> ConsumeAsync(SmartPlaylistDto dto, User user, Guid itemId, CancellationToken cancellationToken)
+        public async Task<ShuffleConsumeResult> ConsumeAsync(SmartPlaylistDto dto, User user, Guid itemId, CancellationToken cancellationToken)
         {
             if (dto.ShuffleMode != ShuffleMode.RoundBased)
             {
-                return false;
+                return new ShuffleConsumeResult(false, 0, Array.Empty<Guid>());
             }
 
             if (itemId == Guid.Empty)
             {
-                return false;
+                return new ShuffleConsumeResult(false, 0, Array.Empty<Guid>());
             }
 
             if (user is null || user.Id == Guid.Empty)
             {
                 _logger.LogWarning("Cannot consume shuffle item {ItemId}: user identifier is empty.", itemId);
-                return false;
+                return new ShuffleConsumeResult(false, 0, Array.Empty<Guid>());
             }
 
             if (!Guid.TryParse(dto.Id, out var playlistId) || playlistId == Guid.Empty)
             {
                 _logger.LogWarning("Cannot consume shuffle item for playlist '{PlaylistName}': invalid playlist identifier.", dto.Name);
-                return false;
+                return new ShuffleConsumeResult(false, 0, Array.Empty<Guid>());
             }
 
             await using var lease = await AcquireLockAsync(playlistId, user.Id, cancellationToken).ConfigureAwait(false);
@@ -190,20 +232,20 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
             if (currentDto is null)
             {
                 _logger.LogDebug("Playlist {PlaylistId} no longer exists; nothing to consume.", playlistId);
-                return false;
+                return new ShuffleConsumeResult(false, 0, Array.Empty<Guid>());
             }
 
             if (currentDto.ShuffleMode != ShuffleMode.RoundBased)
             {
                 _logger.LogDebug("Shuffle was disabled for playlist {PlaylistId} since the playback stop was queued; nothing to consume.", playlistId);
-                return false;
+                return new ShuffleConsumeResult(false, 0, Array.Empty<Guid>());
             }
 
             var state = await _stateStore.LoadAsync(playlistId, user.Id, cancellationToken).ConfigureAwait(false);
             if (state is null)
             {
                 _logger.LogDebug("No shuffle state found for playlist {PlaylistId}, user {UserId}; nothing to consume.", playlistId, user.Id);
-                return false;
+                return new ShuffleConsumeResult(false, 0, Array.Empty<Guid>());
             }
 
             // Suppress CA5394: Random is acceptable here - we're not using it for security purposes, just for shuffling playlist items
@@ -214,7 +256,11 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
             if (!consumed)
             {
                 _logger.LogDebug("Item {ItemId} is not part of the current shuffle round for playlist {PlaylistId}, user {UserId}.", itemId, playlistId, user.Id);
-                return false;
+
+                // The save is skipped because nothing changed, but the caller still needs the
+                // current window, so compute it exactly as the success path does.
+                var unchangedWindow = ShuffleRoundEngine.BuildWindow(state, currentDto.MaxItems ?? 0, currentDto.MaxPlayTimeMinutes ?? 0);
+                return new ShuffleConsumeResult(false, state.RoundNumber, unchangedWindow);
             }
 
             await _stateStore.SaveAsync(state, cancellationToken).ConfigureAwait(false);
@@ -230,7 +276,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
                 if (mapping is null)
                 {
                     _logger.LogWarning("User {UserId} has no Jellyfin playlist mapping for '{PlaylistName}'; shuffle state was updated but the playlist was not rewritten.", user.Id, currentDto.Name);
-                    return true;
+                    return new ShuffleConsumeResult(true, state.RoundNumber, window);
                 }
 
                 jellyfinPlaylistId = mapping.JellyfinPlaylistId;
@@ -243,14 +289,14 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
             if (!Guid.TryParse(jellyfinPlaylistId, out var jellyfinPlaylistItemId) || jellyfinPlaylistItemId == Guid.Empty)
             {
                 _logger.LogWarning("No valid Jellyfin playlist identifier for '{PlaylistName}'; shuffle state was updated but the playlist was not rewritten.", currentDto.Name);
-                return true;
+                return new ShuffleConsumeResult(true, state.RoundNumber, window);
             }
 
             var playlist = _libraryManager.GetItemById(jellyfinPlaylistItemId) as Playlist;
             if (playlist is null)
             {
                 _logger.LogWarning("Jellyfin playlist {JellyfinPlaylistId} for '{PlaylistName}' was not found; shuffle state was updated but the playlist was not rewritten.", jellyfinPlaylistItemId, currentDto.Name);
-                return true;
+                return new ShuffleConsumeResult(true, state.RoundNumber, window);
             }
 
             // LinkedChild.Create resolves items by library id, which also works for items without a filesystem path.
@@ -277,7 +323,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
                 _logger.LogError(ex, "Failed to update Jellyfin playlist {JellyfinPlaylistId} after consuming item {ItemId}; the next refresh will correct the playlist.", jellyfinPlaylistItemId, itemId);
             }
 
-            return true;
+            return new ShuffleConsumeResult(true, state.RoundNumber, window);
         }
 
         /// <summary>
@@ -341,4 +387,19 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
             }
         }
     }
+
+    /// <summary>
+    /// The upcoming items of the current shuffle round, read without changing any state.
+    /// </summary>
+    /// <param name="RoundNumber">The current round number. Zero when no round exists.</param>
+    /// <param name="ItemIds">The unplayed items of the current round, in round order. Empty when no round exists.</param>
+    public sealed record ShuffleUpcoming(int RoundNumber, IReadOnlyList<Guid> ItemIds);
+
+    /// <summary>
+    /// The outcome of consuming a shuffle item, including the round that is now active.
+    /// </summary>
+    /// <param name="Consumed">Whether the item was marked as played in the current round.</param>
+    /// <param name="RoundNumber">The round number after the consume. Zero when nothing was read.</param>
+    /// <param name="Window">The visible window after the consume, in round order. Empty when nothing was read.</param>
+    public sealed record ShuffleConsumeResult(bool Consumed, int RoundNumber, IReadOnlyList<Guid> Window);
 }

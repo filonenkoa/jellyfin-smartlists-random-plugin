@@ -125,8 +125,8 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
 
                         try
                         {
-                            var consumed = await shuffleService.ConsumeAsync(dto, user, e.Item.Id, _cts.Token).ConfigureAwait(false);
-                            if (consumed)
+                            var result = await shuffleService.ConsumeAsync(dto, user, e.Item.Id, _cts.Token).ConfigureAwait(false);
+                            if (result.Consumed)
                             {
                                 _logger.LogDebug("Consumed shuffle item {ItemId} from playlist '{PlaylistName}' for user {UserId}.", e.Item.Id, dto.Name, user.Id);
                             }
