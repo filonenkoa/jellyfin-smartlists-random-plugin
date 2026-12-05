@@ -26,7 +26,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 
 # Build configuration
-VERSION="10.11.0.0"
+VERSION="12.4.0.0"
 BUILD_OUTPUT_DIR="$PROJECT_ROOT/build_output"
 PLUGIN_NAME="SmartListsRandom"
 
@@ -77,8 +77,8 @@ check_prerequisites() {
 
     # Check .NET version
     DOTNET_VERSION=$(dotnet --version 2>/dev/null | cut -d'.' -f1)
-    if [[ "$DOTNET_VERSION" -lt 9 ]]; then
-        echo -e "${YELLOW}Warning: .NET SDK 9.0 or higher is recommended. Found: $(dotnet --version)${NC}"
+    if [[ "$DOTNET_VERSION" -lt 10 ]]; then
+        echo -e "${YELLOW}Warning: .NET SDK 10.0 or higher is required. Found: $(dotnet --version)${NC}"
     fi
 
     echo -e "${GREEN}✓ .NET SDK found: $(dotnet --version)${NC}"

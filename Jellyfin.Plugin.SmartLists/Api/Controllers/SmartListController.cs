@@ -1997,7 +1997,7 @@ namespace Jellyfin.Plugin.SmartLists.Api.Controllers
         {
             try
             {
-                var users = _userManager.Users
+                var users = _userManager.GetUsers()
                     .Select(u => new
                     {
                         u.Id,

@@ -233,9 +233,10 @@ namespace Jellyfin.Plugin.SmartLists.Services.Collections
                 var mediaLookup = allMedia.ToDictionary(m => m.Id, m => m);
                 AddIncludeOnlyItemsToLookup(mediaLookup, allCollections);
                 AddIncludeOnlyItemsToLookup(mediaLookup, allPlaylists);
+                // Jellyfin 12 resolves linked children by ItemId; LinkedChild.Path is obsolete
                 var newLinkedChildren = newItems
                     .Where(itemId => mediaLookup.ContainsKey(itemId))
-                    .Select(itemId => new LinkedChild { ItemId = itemId, Path = mediaLookup[itemId].Path })
+                    .Select(itemId => new LinkedChild { ItemId = itemId })
                     .ToArray();
 
                 // Calculate collection statistics from the same filtered list used for the actual collection

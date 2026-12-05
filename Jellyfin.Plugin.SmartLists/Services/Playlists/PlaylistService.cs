@@ -199,9 +199,10 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
                     logger.LogDebug("Playlist {PlaylistName} filtered to {FilteredCount} items from {TotalCount} total items",
                         dto.Name, newItems.Length, allUserMedia.Length);
 
+                    // Jellyfin 12 resolves linked children by ItemId; LinkedChild.Path is obsolete
                     var newLinkedChildren = newItems
                         .Where(itemId => mediaLookup.ContainsKey(itemId))
-                        .Select(itemId => new LinkedChild { ItemId = itemId, Path = mediaLookup[itemId].Path })
+                        .Select(itemId => new LinkedChild { ItemId = itemId })
                         .ToArray();
 
                     // Calculate playlist statistics from the same filtered list used for the actual playlist

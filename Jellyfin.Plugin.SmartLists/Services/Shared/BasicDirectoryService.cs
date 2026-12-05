@@ -17,7 +17,10 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
         public FileSystemMetadata? GetDirectory(string path) => null;
         public FileSystemMetadata? GetFileSystemEntry(string path) => null;
         public IReadOnlyList<string> GetFilePaths(string path) => [];
+        public IReadOnlyList<string> GetFilePaths(string path, bool clearCache) => [];
         public IReadOnlyList<string> GetFilePaths(string path, bool clearCache, bool sort) => [];
+        public void Invalidate(string path) { }
+        public void Move(string source, string destination) { }
         public bool IsAccessible(string path) => false;
     }
 }
