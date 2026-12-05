@@ -236,20 +236,63 @@ public class ShuffleRoundEngineTests
     }
 
     [Fact]
-    public void StartNewRound_DoesNotPutLastPlayedFirst()
+    public void StartNewRound_WithFixedSeed_ProducesKnownPermutation()
+    {
+        var a = Guid.NewGuid();
+        var b = Guid.NewGuid();
+        var c = Guid.NewGuid();
+        var state = new ShuffleState();
+
+        ShuffleRoundEngine.Reconcile(state, new[] { C(a), C(b), C(c) }, new Random(42));
+
+        // Fisher-Yates with seed 42 on [a, b, c] yields [b, a, c]. A no-op shuffle
+        // would return the input order and fail both assertions below.
+        Assert.Equal(new[] { b, a, c }, state.RoundOrder);
+        Assert.False(state.RoundOrder.SequenceEqual(new[] { a, b, c }));
+    }
+
+    [Fact]
+    public void StartNewRound_SeedThatShufflesLastPlayedFirst_SwapsItAway()
     {
         var a = Guid.NewGuid();
         var b = Guid.NewGuid();
         var c = Guid.NewGuid();
         var state = NewState(a, b, c);
+        state.Version = 1;
         state.RoundNumber = 1;
         state.LastPlayedItemId = a;
         state.Played.Add(a);
         state.Played.Add(b);
         state.Played.Add(c);
 
-        ShuffleRoundEngine.Reconcile(state, new[] { C(a), C(b), C(c) }, new Random(11));
+        // Seed 7 shuffles [a, b, c] into [a, c, b], so the pre-swap order would
+        // repeat the last-played item first. The swap must move it away.
+        ShuffleRoundEngine.Reconcile(state, new[] { C(a), C(b), C(c) }, new Random(7));
 
+        Assert.Equal(new[] { b, c, a }, state.RoundOrder);
         Assert.NotEqual(a, state.RoundOrder[0]);
+    }
+
+    [Fact]
+    public void StartNewRound_NeverPutsLastPlayedFirst_MultiSeed()
+    {
+        var a = Guid.NewGuid();
+        var b = Guid.NewGuid();
+        var c = Guid.NewGuid();
+
+        for (var seed = 0; seed < 60; seed++)
+        {
+            var state = NewState(a, b, c);
+            state.Version = 1;
+            state.RoundNumber = 1;
+            state.LastPlayedItemId = a;
+            state.Played.Add(a);
+            state.Played.Add(b);
+            state.Played.Add(c);
+
+            ShuffleRoundEngine.Reconcile(state, new[] { C(a), C(b), C(c) }, new Random(seed));
+
+            Assert.True(state.RoundOrder[0] != a, $"Seed {seed} placed the last-played item first.");
+        }
     }
 }

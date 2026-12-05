@@ -20,6 +20,18 @@ public class ShuffleMigrationTests
         }
     };
 
+    private static SmartCollectionDto CollectionWithSorts(params string[] sortNames) => new()
+    {
+        Id = Guid.NewGuid().ToString(),
+        Name = "Test",
+        Order = new OrderDto
+        {
+            SortOptions = sortNames
+                .Select(name => new SortOption { SortBy = name, SortOrder = SortOrder.Ascending })
+                .ToList()
+        }
+    };
+
     [Fact]
     public void ApplyPostProcessing_LegacyShuffleSort_SetsRoundBasedAndRemovesSort()
     {
@@ -81,6 +93,63 @@ public class ShuffleMigrationTests
 
         Assert.Single(dto.Order!.SortOptions!);
         Assert.Equal("Random", dto.Order.SortOptions![0].SortBy);
+    }
+
+    [Fact]
+    public void ApplyPostProcessing_CollectionLegacyShuffleFirst_ReplacesInPlaceAndPreservesOtherSorts()
+    {
+        var dto = CollectionWithSorts("Reshuffle On Open", "Name");
+
+        SmartListFileSystem.ApplyPostProcessing(dto);
+
+        Assert.Equal(new[] { "Random", "Name" }, dto.Order!.SortOptions!.Select(sort => sort.SortBy));
+    }
+
+    [Fact]
+    public void ApplyPostProcessing_CollectionLegacyShuffleLast_ReplacesInPlaceAndPreservesOtherSorts()
+    {
+        var dto = CollectionWithSorts("Name", "Simple Random Next");
+
+        SmartListFileSystem.ApplyPostProcessing(dto);
+
+        Assert.Equal(new[] { "Name", "Random" }, dto.Order!.SortOptions!.Select(sort => sort.SortBy));
+    }
+
+    [Fact]
+    public void ApplyPostProcessing_CollectionOnlyLegacyShuffle_ReplacesWithRandom()
+    {
+        var dto = CollectionWithSorts("Round Based Shuffle");
+
+        SmartListFileSystem.ApplyPostProcessing(dto);
+
+        Assert.Equal(new[] { "Random" }, dto.Order!.SortOptions!.Select(sort => sort.SortBy));
+    }
+
+    [Fact]
+    public void ApplyPostProcessing_CollectionLegacyShuffleOrderName_ReplacesWithRandom()
+    {
+        var dto = new SmartCollectionDto
+        {
+            Id = Guid.NewGuid().ToString(),
+            Name = "Test",
+            Order = new OrderDto { Name = "Simple Random Next" }
+        };
+
+        SmartListFileSystem.ApplyPostProcessing(dto);
+
+        Assert.Equal("Random", dto.Order!.Name);
+        Assert.Null(dto.Order.SortOptions);
+    }
+
+    [Fact]
+    public void ApplyPostProcessing_CollectionMultiSortMigration_IsIdempotent()
+    {
+        var dto = CollectionWithSorts("Round Based Shuffle", "Name");
+
+        SmartListFileSystem.ApplyPostProcessing(dto);
+        SmartListFileSystem.ApplyPostProcessing(dto);
+
+        Assert.Equal(new[] { "Random", "Name" }, dto.Order!.SortOptions!.Select(sort => sort.SortBy));
     }
 
     [Fact]

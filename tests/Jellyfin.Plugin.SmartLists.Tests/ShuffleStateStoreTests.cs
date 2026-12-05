@@ -35,6 +35,9 @@ public class ShuffleStateStoreTests
 
             Assert.NotNull(loaded);
             Assert.Equal(3, loaded!.RoundNumber);
+            Assert.Single(loaded.Candidates);
+            Assert.Equal(state.Candidates[0].ItemId, loaded.Candidates[0].ItemId);
+            Assert.Equal(123, loaded.Candidates[0].RuntimeTicks);
             Assert.Equal(state.RoundOrder, loaded.RoundOrder);
             Assert.True(loaded.Played.SetEquals(state.Played));
             Assert.Equal(state.LastPlayedItemId, loaded.LastPlayedItemId);
