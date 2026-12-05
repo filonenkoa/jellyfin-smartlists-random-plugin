@@ -173,6 +173,60 @@ public class ShuffleQueuePusherTests
     }
 
     [Fact]
+    public async Task Push_DeliveryNotReported_DoesNotRecordAndResends()
+    {
+        var sender = new FakePlayCommandSender();
+        var pusher = CreatePusher(sender, _ => false);
+        var playlistId = Guid.NewGuid();
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid() };
+        var request = Request("session-1", playlistId, ids);
+
+        // A session without a connected controller receives nothing: Jellyfin reports success anyway,
+        // so only the sender's delivery answer may record the batch.
+        sender.Delivered = false;
+
+        Assert.False(await pusher.PushAsync(request, CancellationToken.None));
+
+        sender.Delivered = true;
+        Assert.True(await pusher.PushAsync(request, CancellationToken.None));
+
+        Assert.Equal(2, sender.Calls.Count);
+        Assert.Equal(ids, sender.Calls[1].ItemIds);
+    }
+
+    [Fact]
+    public async Task Push_EpisodeLookupThrows_DoesNotThrowAndSendsNothing()
+    {
+        var sender = new FakePlayCommandSender();
+        var pusher = CreatePusher(sender, _ => throw new InvalidOperationException("library lookup failed"));
+
+        var sent = await pusher.PushAsync(Request("session-1", Guid.NewGuid(), [Guid.NewGuid()]), CancellationToken.None);
+
+        Assert.False(sent);
+        Assert.Empty(sender.Calls);
+    }
+
+    [Fact]
+    public async Task Push_ConcurrentCallsForOneKey_SendsOnce()
+    {
+        var sender = new FakePlayCommandSender();
+        sender.Slow = true;
+        var pusher = CreatePusher(sender, _ => false);
+        var playlistId = Guid.NewGuid();
+        var request = Request("session-1", playlistId, [Guid.NewGuid(), Guid.NewGuid()]);
+
+        var results = await Task.WhenAll(
+            pusher.PushAsync(request, CancellationToken.None),
+            pusher.PushAsync(request, CancellationToken.None));
+
+        // The second event runs after the first has recorded its batch, so it plans nothing new.
+        Assert.Single(sender.Calls);
+        Assert.Equal(1, sender.MaxInFlight);
+        Assert.Contains(true, results);
+        Assert.Contains(false, results);
+    }
+
+    [Fact]
     public async Task Push_LedgerTrimsLeastRecentlyUsedBeyond100Sessions()
     {
         var sender = new FakePlayCommandSender();
@@ -202,24 +256,52 @@ public class ShuffleQueuePusherTests
 
     private sealed class FakePlayCommandSender : IPlayCommandSender
     {
+        private int _inFlight;
+
         public List<(string SessionId, IReadOnlyList<Guid> ItemIds, PlayCommand Command)> Calls { get; } = [];
 
         public Exception? Failure { get; set; }
 
-        public Task SendAsync(
+        public bool Delivered { get; set; } = true;
+
+        public bool Slow { get; set; }
+
+        public int MaxInFlight { get; private set; }
+
+        public async Task<bool> SendAsync(
             string sessionId,
             IReadOnlyList<Guid> itemIds,
             PlayCommand command,
             CancellationToken cancellationToken)
         {
-            Calls.Add((sessionId, itemIds.ToList(), command));
-
-            if (Failure is not null)
+            var inFlight = Interlocked.Increment(ref _inFlight);
+            if (inFlight > MaxInFlight)
             {
-                throw Failure;
+                MaxInFlight = inFlight;
             }
 
-            return Task.CompletedTask;
+            try
+            {
+                if (Slow)
+                {
+                    // Let a competing push reach the same seam, so an unserialized pusher overlaps here.
+                    await Task.Yield();
+                    await Task.Yield();
+                }
+
+                Calls.Add((sessionId, itemIds.ToList(), command));
+
+                if (Failure is not null)
+                {
+                    throw Failure;
+                }
+
+                return Delivered;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _inFlight);
+            }
         }
     }
 }

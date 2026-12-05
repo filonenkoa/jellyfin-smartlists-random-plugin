@@ -32,12 +32,31 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
         }
 
         /// <inheritdoc />
-        public Task SendAsync(
+        /// <remarks>
+        /// Jellyfin's <c>SendPlayCommand</c> silently succeeds when the session has no connected
+        /// controller, so delivery is answered from the session's controllers before sending: an
+        /// unknown session or one without an active controller reports <c>false</c> and the caller
+        /// retries on the next playback event.
+        /// </remarks>
+        public async Task<bool> SendAsync(
             string sessionId,
             IReadOnlyList<Guid> itemIds,
             PlayCommand command,
             CancellationToken cancellationToken)
         {
+            var session = _sessionManager.Sessions
+                .FirstOrDefault(candidate => string.Equals(candidate.Id, sessionId, StringComparison.OrdinalIgnoreCase));
+
+            if (session is null)
+            {
+                return false;
+            }
+
+            if (!session.SessionControllers.Any(controller => controller.IsSessionActive))
+            {
+                return false;
+            }
+
             var request = new PlayRequest
             {
                 ItemIds = itemIds.ToArray(),
@@ -45,7 +64,11 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
                 ControllingUserId = Guid.Empty
             };
 
-            return _sessionManager.SendPlayCommand(string.Empty, sessionId, request, cancellationToken);
+            await _sessionManager
+                .SendPlayCommand(string.Empty, sessionId, request, cancellationToken)
+                .ConfigureAwait(false);
+
+            return true;
         }
     }
 }

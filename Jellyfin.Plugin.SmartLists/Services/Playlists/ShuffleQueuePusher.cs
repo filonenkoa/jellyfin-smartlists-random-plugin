@@ -45,9 +45,9 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
     /// </summary>
     /// <remarks>
     /// The decision itself belongs to <see cref="ShuffleQueuePlanner"/>; this class only adds the
-    /// memory the planner cannot hold, plus the send. Identifiers are recorded after a successful
-    /// send only, so a failed push is retried on the next playback event. A failed session never
-    /// surfaces as an exception to the caller.
+    /// memory the planner cannot hold, plus the send. Identifiers are recorded after a delivered send
+    /// only, so a failed or undelivered push is retried on the next playback event. Every step is
+    /// serialized per session and playlist, and nothing escapes as an exception.
     /// </remarks>
     public sealed class ShuffleQueuePusher
     {
@@ -64,6 +64,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
         private readonly Func<Guid, bool> _isEpisode;
         private readonly ILogger<ShuffleQueuePusher> _logger;
         private readonly ConcurrentDictionary<string, LedgerEntry> _ledger = new();
+        private readonly ConcurrentDictionary<string, SemaphoreSlim> _gates = new();
 
         /// <summary>
         /// Initializes a new instance of the <see cref="ShuffleQueuePusher"/> class.
@@ -86,10 +87,59 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
         /// </summary>
         /// <param name="request">The facts of the event. Never null.</param>
         /// <param name="cancellationToken">Cancellation token.</param>
-        /// <returns><c>true</c> when a batch was sent; <c>false</c> when the planner skipped or the send failed.</returns>
+        /// <returns><c>true</c> when a batch reached a connected controller; <c>false</c> when the
+        /// planner skipped, the send failed or delivery was not reported.</returns>
+        /// <remarks>
+        /// No exception escapes: the item lookup, the ledger and the send all run inside one guarded
+        /// region, because playback events are fire-and-forget and a broken session is not an error.
+        /// </remarks>
         public async Task<bool> PushAsync(ShufflePushRequest request, CancellationToken cancellationToken)
         {
-            var key = LedgerKey(request.SessionId, request.PlaylistId);
+            var acquired = false;
+            SemaphoreSlim? gate = null;
+
+            try
+            {
+                var key = LedgerKey(request.SessionId, request.PlaylistId);
+                gate = _gates.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
+                await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                acquired = true;
+
+                return await PushWithinGateAsync(request, key, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Failed to push shuffle items to session {SessionId} for playlist '{PlaylistName}'.",
+                    SafeSessionId(request),
+                    SafePlaylistName(request));
+                return false;
+            }
+            finally
+            {
+                // A cancelled wait owns nothing, so releasing would open the gate for two pushes.
+                if (acquired && gate is not null)
+                {
+                    gate.Release();
+                }
+            }
+        }
+
+        private static string LedgerKey(string sessionId, Guid playlistId)
+            => $"{sessionId:N}:{playlistId:N}";
+
+        private static string SafeSessionId(ShufflePushRequest request)
+            => request?.SessionId ?? "unknown";
+
+        private static string SafePlaylistName(ShufflePushRequest request)
+            => request?.PlaylistName ?? "unknown";
+
+        private async Task<bool> PushWithinGateAsync(
+            ShufflePushRequest request,
+            string key,
+            CancellationToken cancellationToken)
+        {
             var alreadyPushed = LoadLedger(key, request.RoundNumber);
 
             var plan = ShuffleQueuePlanner.Plan(new ShuffleQueuePlanInput(
@@ -118,7 +168,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
 
             // Jellyfin replaces a one-item request whose item is an episode with the rest of the
             // series, so the pushed item would not play in shuffle order. Two or more items are sent
-            // as requested.
+            // as requested. The lookup can fail, so it stays inside the guarded region of PushAsync.
             if (plan.ItemIds.Count == 1 && _isEpisode(plan.ItemIds[0]))
             {
                 _logger.LogInformation(
@@ -127,30 +177,29 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
                 return false;
             }
 
-            try
+            var delivered = await _sender
+                .SendAsync(request.SessionId, plan.ItemIds, PlayCommand.PlayLast, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!delivered)
             {
-                await _sender
-                    .SendAsync(request.SessionId, plan.ItemIds, PlayCommand.PlayLast, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                // The session may be gone or the user may lack full play access. Nothing is recorded,
-                // so the next playback event pushes the same items again.
-                _logger.LogWarning(
-                    ex,
-                    "Failed to push shuffle items to session {SessionId} for playlist '{PlaylistName}'.",
-                    request.SessionId,
-                    request.PlaylistName);
+                // Nothing entered the queue, so nothing is recorded and the next event retries the batch.
+                _logger.LogInformation(
+                    "Skipped shuffle push for playlist '{PlaylistName}': session {SessionId} reported no delivery.",
+                    request.PlaylistName,
+                    request.SessionId);
                 return false;
             }
 
+            // Merged rather than overwritten: a concurrent round-2 event must not drop the identifiers
+            // this round already pushed.
+            var merged = new HashSet<Guid>(alreadyPushed);
             foreach (var itemId in plan.ItemIds)
             {
-                alreadyPushed.Add(itemId);
+                merged.Add(itemId);
             }
 
-            _ledger[key] = new LedgerEntry(request.RoundNumber, alreadyPushed, DateTime.UtcNow);
+            _ledger[key] = new LedgerEntry(request.RoundNumber, merged, DateTime.UtcNow);
             TrimLedger();
 
             _logger.LogInformation(
@@ -162,15 +211,12 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
             return true;
         }
 
-        private static string LedgerKey(string sessionId, Guid playlistId)
-            => $"{sessionId:N}:{playlistId:N}";
-
         private HashSet<Guid> LoadLedger(string key, int roundNumber)
         {
             if (_ledger.TryGetValue(key, out var entry) && entry.RoundNumber == roundNumber)
             {
-                // Copied so a concurrent event for the same session cannot mutate the set in use here.
-                return new HashSet<Guid>(entry.Pushed);
+                // Read-only here: the caller merges into a copy, and the gate keeps other events away.
+                return entry.Pushed;
             }
 
             // A missing entry or a new round means nothing has been pushed yet.
@@ -192,6 +238,13 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
                 .ToList())
             {
                 _ledger.TryRemove(pair.Key, out _);
+            }
+
+            // A gate is only needed while its ledger entry exists; dropping stale gates keeps the
+            // per-session bookkeeping bounded as well.
+            foreach (var gate in _gates.Where(entry => !_ledger.ContainsKey(entry.Key)).ToList())
+            {
+                _gates.TryRemove(gate.Key, out _);
             }
         }
 

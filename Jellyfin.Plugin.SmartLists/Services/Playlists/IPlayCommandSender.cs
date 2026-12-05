@@ -12,6 +12,9 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
     /// <remarks>
     /// Implementations must not throw when the session is gone: a session disappears at any moment
     /// and the caller treats a failed push as a retry on the next playback event, not an error.
+    /// Jellyfin's own <c>SendPlayCommand</c> returns no delivery information, so an implementation
+    /// has to answer for delivery itself - typically by looking up the session's controllers before
+    /// sending.
     /// </remarks>
     public interface IPlayCommandSender
     {
@@ -22,8 +25,9 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
         /// <param name="itemIds">The items to queue, in the order they should play. Never null.</param>
         /// <param name="command">How the items enter the queue, e.g. <see cref="PlayCommand.PlayLast"/>.</param>
         /// <param name="cancellationToken">Cancellation token.</param>
-        /// <returns>A task representing the send.</returns>
-        Task SendAsync(
+        /// <returns><c>true</c> when the command reached at least one connected controller;
+        /// <c>false</c> when the session is unknown or has no controller to receive it.</returns>
+        Task<bool> SendAsync(
             string sessionId,
             IReadOnlyList<Guid> itemIds,
             PlayCommand command,
