@@ -132,6 +132,14 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
 
                 foreach (var dto in targets.MappedPlaylists)
                 {
+                    // Checked before GetUpcomingAsync, which takes the (playlist, user) lock and
+                    // rebuilds the window: that work is wasted when keep-playing is off.
+                    if (!dto.ShuffleAutoContinue)
+                    {
+                        SkipPush(dto.Name, ShufflePushTrigger.Start, "auto-continue disabled");
+                        continue;
+                    }
+
                     try
                     {
                         var upcoming = await shuffleService.GetUpcomingAsync(dto, targets.User, _cts.Token).ConfigureAwait(false);
@@ -225,10 +233,15 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
                     }
                 }
 
-                if (targets.User is null || targets.MappedPlaylists.Count == 0 || sessionResults.Count == 0)
+                if (targets.User is null || targets.MappedPlaylists.Count == 0)
                 {
-                    // Either nothing is mapped to this session's user, or the session user was
-                    // not part of the stop event, so there is no consumed window to push.
+                    // ResolveSessionTargetsAsync already logged the reason.
+                    return;
+                }
+
+                if (sessionResults.Count == 0)
+                {
+                    SkipPush(null, ShufflePushTrigger.EndOfQueue, $"the playback-stop event did not report session user {targets.User.Id}, so no round window was consumed for them");
                     return;
                 }
 
@@ -236,6 +249,15 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
 
                 foreach (var (dto, result) in sessionResults)
                 {
+                    // Only a round item that this stop actually consumed may extend the round: the
+                    // window of an unconsumed round is still the whole round, and pushing it for an
+                    // unrelated item would hijack the session.
+                    if (!ShuffleStopGate.ShouldPushOnStop(targets.Facts, result.Consumed, e.PlayedToCompletion, out var skipReason))
+                    {
+                        SkipPush(dto.Name, ShufflePushTrigger.EndOfQueue, skipReason);
+                        continue;
+                    }
+
                     try
                     {
                         await PushAsync(
@@ -312,11 +334,22 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
                 return new SessionTargets(roundPlaylists, null, [], facts);
             }
 
-            var userManager = _serviceProvider.GetRequiredService<IUserManager>();
-            var user = userManager.GetUserById(session.UserId);
+            User? user = null;
+            try
+            {
+                var userManager = _serviceProvider.GetRequiredService<IUserManager>();
+                user = userManager.GetUserById(session.UserId);
+            }
+            catch (Exception ex)
+            {
+                // Consumption must not depend on this lookup: a user read failure only rules the
+                // push out, so report it as "no push target" instead of throwing into the handler.
+                _logger.LogDebug(ex, "Failed to read session user {UserId} for the {Trigger} trigger.", session.UserId, trigger);
+            }
+
             if (user is null)
             {
-                SkipPush(null, trigger, $"session user {session.UserId} no longer exists");
+                SkipPush(null, trigger, $"session user {session.UserId} is not available");
                 return new SessionTargets(roundPlaylists, null, [], facts);
             }
 
@@ -347,14 +380,8 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
                 return;
             }
 
-            // The end-of-queue net only fires once the client has nothing left to play; pushing
-            // earlier would duplicate what the client already queued itself.
-            if (trigger == ShufflePushTrigger.EndOfQueue && facts.QueueRemaining != 0)
-            {
-                SkipPush(dto.Name, trigger, $"session queue still has {facts.QueueRemaining} items left");
-                return;
-            }
-
+            // The stop path has already run ShuffleStopGate over these facts, so the decision here
+            // is only about what the event itself can address.
             if (!Guid.TryParse(dto.Id, out var playlistId))
             {
                 SkipPush(dto.Name, trigger, "the playlist identifier is invalid");
@@ -424,11 +451,18 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
 
             if (users.Count == 0 && e.Session is not null && e.Session.UserId != Guid.Empty)
             {
-                var userManager = _serviceProvider.GetRequiredService<IUserManager>();
-                var sessionUser = userManager.GetUserById(e.Session.UserId);
-                if (sessionUser is not null)
+                try
                 {
-                    users.Add(sessionUser);
+                    var userManager = _serviceProvider.GetRequiredService<IUserManager>();
+                    var sessionUser = userManager.GetUserById(e.Session.UserId);
+                    if (sessionUser is not null)
+                    {
+                        users.Add(sessionUser);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Failed to read the session user of the stopped playback for item {ItemId}; consumption continues with the reported users.", e.Item?.Id);
                 }
             }
 
