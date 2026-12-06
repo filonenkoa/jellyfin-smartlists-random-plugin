@@ -55,12 +55,29 @@ public class ShuffleQueuePlannerTests
     }
 
     [Fact]
-    public void Plan_NoMediaControl_Skips()
+    public void Plan_StartTrigger_NoMediaControl_Skips()
     {
         var plan = ShuffleQueuePlanner.Plan(Input(supportsMediaControl: false));
 
         Assert.Empty(plan.ItemIds);
         Assert.Equal("session does not support media control", plan.SkipReason);
+    }
+
+    [Fact]
+    public void Plan_EndOfQueue_IgnoresMediaControlFlag()
+    {
+        var a = Guid.NewGuid();
+        var b = Guid.NewGuid();
+
+        // Jellyfin Web drops the flag while it tears down the player that just ended the queue,
+        // but it still accepts the append. Gating the boundary push on the flag silences the stream.
+        var plan = ShuffleQueuePlanner.Plan(Input(
+            trigger: ShufflePushTrigger.EndOfQueue,
+            upcoming: [a, b],
+            supportsMediaControl: false));
+
+        Assert.Equal(new[] { a, b }, plan.ItemIds);
+        Assert.Null(plan.SkipReason);
     }
 
     [Fact]
@@ -199,19 +216,21 @@ public class ShuffleQueuePlannerTests
     }
 
     [Fact]
-    public void Plan_EndOfQueue_ExcludesCurrentlyPlayingItem()
+    public void Plan_EndOfQueue_NewRoundKeepsTheItemThatJustStopped()
     {
-        var current = Guid.NewGuid();
+        var justStopped = Guid.NewGuid();
         var next = Guid.NewGuid();
 
-        // The stop of the last queue item reports a window that still contains the item just played:
-        // the new batch must start after it.
+        // The stop of the round's last queue item resets the round: the item that just ended belongs
+        // to the new round now and is still unplayed. Excluding it would leave the new round
+        // permanently one item short - it would never be queued again, the round would never complete,
+        // and the stream would stop exactly at the boundary this feature exists for.
         var plan = ShuffleQueuePlanner.Plan(Input(
             trigger: ShufflePushTrigger.EndOfQueue,
-            upcoming: [current, next],
-            currentItemId: current));
+            upcoming: [justStopped, next],
+            currentItemId: justStopped));
 
-        Assert.Equal(new[] { next }, plan.ItemIds);
+        Assert.Equal(new[] { justStopped, next }, plan.ItemIds);
         Assert.Null(plan.SkipReason);
     }
 

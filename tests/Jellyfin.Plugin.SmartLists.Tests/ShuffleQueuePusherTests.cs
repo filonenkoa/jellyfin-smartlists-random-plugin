@@ -54,7 +54,7 @@ public class ShuffleQueuePusherTests
         => new(sender, isEpisode, NullLogger<ShuffleQueuePusher>.Instance);
 
     [Fact]
-    public async Task Push_SendsBatchWithPlayLast()
+    public async Task Push_StartSendsPlayLast()
     {
         var sender = new FakePlayCommandSender();
         var pusher = CreatePusher(sender, _ => false);
@@ -62,12 +62,32 @@ public class ShuffleQueuePusherTests
         var a = Guid.NewGuid();
         var b = Guid.NewGuid();
 
-        var sent = await pusher.PushAsync(Request("session-1", playlistId, [a, b]), CancellationToken.None);
+        var sent = await pusher.PushAsync(
+            Request("session-1", playlistId, [a, b], trigger: ShufflePushTrigger.Start),
+            CancellationToken.None);
 
         Assert.True(sent);
         var call = Assert.Single(sender.Calls);
         Assert.Equal("session-1", call.SessionId);
         Assert.Equal(PlayCommand.PlayLast, call.Command);
+        Assert.Equal(new[] { a, b }, call.ItemIds);
+    }
+
+    [Fact]
+    public async Task Push_EndOfQueueSendsPlayNow()
+    {
+        var sender = new FakePlayCommandSender();
+        var pusher = CreatePusher(sender, _ => false);
+        var a = Guid.NewGuid();
+        var b = Guid.NewGuid();
+
+        // The boundary push must start the new round: once Jellyfin Web is on its details page,
+        // an append is delivered but never plays, and the stream stalls.
+        var sent = await pusher.PushAsync(Request("session-1", Guid.NewGuid(), [a, b]), CancellationToken.None);
+
+        Assert.True(sent);
+        var call = Assert.Single(sender.Calls);
+        Assert.Equal(PlayCommand.PlayNow, call.Command);
         Assert.Equal(new[] { a, b }, call.ItemIds);
     }
 
@@ -97,6 +117,27 @@ public class ShuffleQueuePusherTests
         Assert.False(await pusher.PushAsync(request, CancellationToken.None));
 
         Assert.Single(sender.Calls);
+    }
+
+    [Fact]
+    public async Task Push_ForceRetryResendsTheBatchAfterTheClientDroppedIt()
+    {
+        var sender = new FakePlayCommandSender();
+        var pusher = CreatePusher(sender, _ => false);
+        var playlistId = Guid.NewGuid();
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid() };
+        var request = Request("session-1", playlistId, ids);
+
+        Assert.True(await pusher.PushAsync(request, CancellationToken.None));
+        Assert.False(await pusher.PushAsync(request, CancellationToken.None));
+
+        // The delivered command can still be dropped while the client switches from its player to
+        // the details page; the retry must send the same batch again instead of seeing "no new items".
+        Assert.True(await pusher.PushAsync(request with { ForceRetry = true }, CancellationToken.None));
+
+        Assert.Equal(2, sender.Calls.Count);
+        Assert.Equal(ids, sender.Calls[1].ItemIds);
+        Assert.Equal(PlayCommand.PlayNow, sender.Calls[1].Command);
     }
 
     [Fact]

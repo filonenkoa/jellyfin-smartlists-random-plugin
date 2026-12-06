@@ -19,15 +19,20 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
     /// <param name="RoundNumber">The round the upcoming items belong to. A new number clears the session's ledger.</param>
     /// <param name="Trigger">The playback event that triggered the push.</param>
     /// <param name="Facts">The session queue facts relative to the item currently playing.</param>
-    /// <param name="CurrentItemId">The item the session is playing right now. It is never queued again:
-    /// consumption happens on stop, so the item that just started is still in <paramref name="Upcoming"/>
-    /// and <see cref="ShuffleSessionFacts.AheadIds"/> does not cover it.</param>
+    /// <param name="CurrentItemId">Start trigger only: the item the session started playing. It is never
+    /// queued again, because consumption happens on stop, so the item that just started is still in
+    /// <paramref name="Upcoming"/> and <see cref="ShuffleSessionFacts.AheadIds"/> does not cover it.
+    /// On the EndOfQueue trigger the reported item has already ended, so its identifier is ignored and
+    /// it remains a candidate of the round it now belongs to.</param>
     /// <param name="Upcoming">The unplayed items of the current round, in round order.</param>
     /// <param name="AutoContinueEnabled">Whether the playlist keeps playing on its own.</param>
     /// <param name="InSyncPlayGroup">Whether the session's user belongs to a SyncPlay group.</param>
     /// <param name="SupportsMediaControl">Whether the session accepts play commands.</param>
     /// <param name="StartedItemIsUpcoming">Start trigger only: the item that just began is in <paramref name="Upcoming"/>.</param>
     /// <param name="PlayedToCompletion">EndOfQueue trigger only: the item played to its end.</param>
+    /// <param name="ForceRetry">EndOfQueue retry only: send the batch again even though the ledger already
+    /// holds its identifiers. A delivered command can still be dropped by a client that is switching
+    /// away from its player; the retry is how the boundary push survives that window.</param>
     public sealed record ShufflePushRequest(
         string SessionId,
         Guid PlaylistId,
@@ -41,7 +46,8 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
         bool InSyncPlayGroup,
         bool SupportsMediaControl,
         bool StartedItemIsUpcoming,
-        bool PlayedToCompletion);
+        bool PlayedToCompletion,
+        bool ForceRetry = false);
 
     /// <summary>
     /// Pushes shuffle batches into a live session's play queue, remembering per session and playlist
@@ -181,7 +187,11 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
             string key,
             CancellationToken cancellationToken)
         {
-            var alreadyPushed = LoadLedger(key, request.RoundNumber);
+            // A retry of a command the client dropped must produce the same batch: the first attempt
+            // already recorded the identifiers, and filtering on them would make the retry a no-op.
+            var alreadyPushed = request.ForceRetry
+                ? new HashSet<Guid>()
+                : LoadLedger(key, request.RoundNumber);
 
             var input = new ShuffleQueuePlanInput(
                 request.Trigger,
@@ -228,8 +238,17 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
                 }
             }
 
+            // A top-up appends after whatever the user queued. The round boundary starts the new round
+            // instead: the client's queue is exhausted, and once Jellyfin Web has left its player an
+            // append is accepted but never plays (live reproduction: Pushed 6 logged, the session stayed
+            // idle on the details page). PlayNow starts the batch in either state, at the cost of the
+            // fullscreen restart that is intended at the boundary (spec 7.3).
+            var playCommand = request.Trigger == ShufflePushTrigger.EndOfQueue
+                ? PlayCommand.PlayNow
+                : PlayCommand.PlayLast;
+
             var delivered = await _sender
-                .SendAsync(request.SessionId, plan.ItemIds, PlayCommand.PlayLast, cancellationToken)
+                .SendAsync(request.SessionId, plan.ItemIds, playCommand, cancellationToken)
                 .ConfigureAwait(false);
 
             // Any attempt that reached the send marks the entry as recently used, delivered or not: a

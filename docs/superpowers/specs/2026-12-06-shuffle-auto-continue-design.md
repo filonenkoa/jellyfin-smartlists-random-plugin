@@ -101,21 +101,23 @@ mid-item stop.
 |---|---|---|
 | 7.1 | Push leaf item ids that the engine already ordered, never a playlist id | `SessionManager` expands folders itself and that order would ignore the round |
 | 7.2 | Two trigger points: `PlaybackStart` top-up, `PlaybackStopped` end-of-queue net | Top-up keeps the queue live (clean append, no fullscreen); the net covers queue-exhausted and refresh-changed cases |
-| 7.3 | `PlayCommand.PlayLast` | Appends after anything the user queued; the idle fallback is acceptable per 6.3 |
+| 7.3 | `PlayCommand.PlayLast` for top-ups, `PlayCommand.PlayNow` at the round boundary | A top-up appends after anything the user queued. The boundary starts the new round after the client's queue was exhausted; once Jellyfin Web has left its player it accepts an append but never plays it, so the boundary push must start playback (live reproduction: `Pushed 6` was logged while the session stayed on its details page). The fullscreen restart is the intended boundary behavior (section 9) |
 | 7.4 | Stop trigger requires `PlayedToCompletion == true` | That is the user's chosen "silence on manual stop" rule |
 | 7.5 | Top-up trigger requires the started item to be in the upcoming window | Prevents hijacking playback that has nothing to do with the round |
 | 7.6 | Batch source is `BuildWindow(state, MaxItems, MaxPlayTimeMinutes)` | Same truth as the visible playlist; empty window means silence |
 | 7.7 | Threshold 5 unplayed items ahead, batch cap 50 | Top-up fires near the end of a full queue; 50 bounds the queue |
 | 7.8 | Dedup ledger keyed by `(sessionId, playlistId)`, reset when the round number changes | One item per session per round, and a new round legitimately re-pushes everything |
 | 7.9 | Filter against the ids **ahead** of the current item in the session queue, not the whole reported queue | The reported queue still lists items that already played; filtering on it would silence the round boundary, which is exactly the moment the feature exists for |
-| 7.10 | Skip push when: option off, SyncPlay group, `!SupportsMediaControl`, session user unmapped, batch is a single `Episode`, batch empty | Each maps to a concrete failure in section 2 |
+| 7.10 | Skip push when: option off, SyncPlay group, `!SupportsMediaControl` (**start trigger only**), session user unmapped, batch is a single `Episode`, batch empty | Each maps to a concrete failure in section 2. The capability gate is Start-only: Jellyfin Web reports `false` while it tears down the player that just ended the queue but still accepts the append; gating the boundary push on it silences the stream (live reproduction: round 4 ended, the push waited out the settle delay, then skipped "session does not support media control"). An undeliverable send is still caught by the delivery report (7.11) |
 | 7.11 | Record pushed ids only when the send reports delivery | A `SendPlayCommand` to a session with no connected controller returns success and sends nothing; recording those ids would lose the batch for the rest of the round |
 | 7.12 | All push errors caught and logged at `Warning`; consumption unaffected | Push is a bonus, not part of round integrity |
 | 7.13 | The pusher serializes per ledger key and merges instead of overwriting | Session events arrive fire-and-forget; two overlapping calls would otherwise send the same batch twice and forget the loser's ids |
-| 7.14 | Exclude the **currently playing item** from the batch, not just the ids ahead of it | Consumption happens on stop, so the item that just started is still in the unplayed window; pushing it would play it twice and keep the queue from ever reading as exhausted, killing the boundary push |
+| 7.14 | Exclude the **currently playing item** from the batch, not just the ids ahead of it - on the `PlaybackStart` trigger only | Consumption happens on stop, so the item that just started is still in the unplayed window; pushing it would play it twice and keep the queue from ever reading as exhausted, killing the boundary push. On `PlaybackStopped` nothing is playing: the reported item has ended, and after a round reset it is an ordinary candidate of the new round. Excluding it there leaves the round one item short forever (live reproduction: round 2 queued 25 of 26, the 26th was never pushed, round 2 stalled with one item unplayed) |
 | 7.15 | The boundary push also fires when the stopped item was already consumed in this round (`AlreadyConsumed`) | Jellyfin can report the final stop twice (session cleanup); requiring only `Consumed` would make the second event silence the stream. An unrelated item is neither consumed nor last-played, so 7.5 still holds |
 | 7.16 | A single-`Episode` batch is extended to two ids when another candidate exists, instead of skipped | This deployment plays cartoons; a window narrowed to one episode would otherwise never continue |
 | 7.17 | `Information` is reserved for the three decisions a user greps for (`Consumed`, `Pushed N`, `Skipped shuffle push`); "session not targeted" diagnostics are `Debug` | Per-event `Information` lines from every household member watching something else fill the log |
+| 7.18 | The end-of-queue push waits ~2 s after the stop before sending | The client is still tearing down its player when it reports the stop that ended the queue; a play command inside that window is resolved and then discarded with the teardown (live reproduction: round 2 ended, the pusher sent round 3, the session stayed idle and silent). Waiting lets the client go idle, then the append is accepted and playback restarts |
+| 7.19 | A delivered boundary command is repeated (up to 2 times, 2 s apart) while the session stays idle | Delivery is not playback: Jellyfin Web can still drop the command while it switches from its player to the details page, and the session stays idle with the new round queued (live reproduction: `Pushed 6` logged, four minutes of silence). Re-sending while idle recovers the stream; a session that is playing - our batch or the user's own choice - ends the retries, so a manual start is never hijacked |
 
 ## 8. Architecture
 
@@ -211,7 +213,9 @@ public Task<ShuffleConsumeResult> ConsumeAsync(SmartPlaylistDto dto, User user, 
 
 1. `!AutoContinueEnabled` → skip `"auto-continue disabled"`.
 2. `InSyncPlayGroup` → skip `"session is in a SyncPlay group"`.
-3. `!SupportsMediaControl` → skip `"session does not support media control"`.
+3. `Trigger == Start && !SupportsMediaControl` → skip `"session does not support media control"`. The boundary
+   push goes to a session that was playing this round seconds earlier; the flag reads `false` during teardown even
+   though the append still works (decision 7.10).
 4. `Trigger == Start && QueueReported == 0` → skip `"session reported no queue snapshot"`. Without a snapshot
    there is no way to know what the client is about to play, and pushing could duplicate its own queue.
 5. `Trigger == Start && !StartedItemIsUpcoming` → skip `"started item is not part of the current round"`.
@@ -221,6 +225,10 @@ public Task<ShuffleConsumeResult> ConsumeAsync(SmartPlaylistDto dto, User user, 
    The current item must be excluded explicitly: consumption happens on stop, so the item that just started is still
    in the unplayed window, and `AheadIds` does not cover it. Without this the top-up re-queues the playing item and
    the duplicate keeps the queue from ever reaching the exhausted state the boundary push waits for.
+   The exclusion applies to the `Start` trigger only. A stop has no playing item - the reported item has ended - and
+   after a round reset that item is an ordinary candidate of the new round. Excluding it at the boundary would push
+   25 of 26 items and leave the round permanently one item short: the remaining item is only ever a single candidate,
+   so the single-episode guard skips it, the round never completes and playback stops (decision 7.14).
 9. Take the first `BatchSize`.
 10. Empty → skip `"no new items"`.
 11. Otherwise return the batch.
@@ -257,9 +265,17 @@ fire-and-forget with the existing full try/catch, and shares one private helper 
   `ShuffleStopGate.ShouldPushOnStop(facts, result.Consumed, result.AlreadyConsumed, e.PlayedToCompletion, out reason)`,
   which requires: the session reported a queue at all, the item belongs to this round (`Consumed` or
   `AlreadyConsumed`), the stopped item was the last in the session queue (`facts.QueueRemaining == 0`), and playback
-  completed. Push with the window and round number returned by `ConsumeAsync`, and `CurrentItemId = e.Item.Id`.
+  completed. Push with the window and round number returned by `ConsumeAsync`; `CurrentItemId = e.Item.Id` is
+  passed through, but the planner ignores it for this trigger - nothing is playing, and the item that just ended
+  stays a candidate of the new round (decision 7.14).
   The round-membership gate is what keeps decision 7.5 true at the queue boundary: finishing an unrelated item
   must not append the round to that device.
+  Once at least one playlist qualifies, wait `EndOfQueueSettleDelay` (~2 s) before the first push: the client is
+  still tearing down the player it used for the queue, and a play command inside that window is discarded with the
+  teardown (decision 7.18). The wait happens once per stop event, not per playlist. After the sends, wait
+  `EndOfQueueRetryDelay` (~2 s) and re-send the delivered batches while the session reports no current item, up to
+  `EndOfQueueRetryCount` (2) times: delivery is not playback, and a client switching to its details page can drop
+  the command (decision 7.19). A playing session ends the retries.
 - Session facts come from `e.Session` (`Id`, `UserId`, `SupportsMediaControl`, `NowPlayingQueue`). No session,
   empty session user, or unmapped user → no push, consumption still uses the existing `BuildUsers` path. A failure
   to read the playlist store or the session user removes the *push target* only - consumption must still run.
@@ -280,7 +296,7 @@ preserves `ShuffleMode` when the request arrives as the non-polymorphic DTO.
 
 | Case | Behavior |
 |---|---|
-| Queue already ended, last item played to completion | Push restarts web playback (fullscreen) - intended |
+| Queue already ended, last item played to completion | The boundary push uses `PlayNow` and restarts web playback (fullscreen) - intended |
 | Stop in the middle of the last queue item | No push, silence; item still consumed |
 | Session with no connected controller | `SendPlayCommand` sends nothing and returns success, so the sender reports `false`, nothing is recorded, and the next event retries |
 | `MaxItems` smaller than the round | Batch = current window; new items arrive as the window slides |
@@ -291,6 +307,7 @@ preserves `ShuffleMode` when the request arrives as the non-polymorphic DTO.
 | Client reports no queue snapshot at `PlaybackStopped` | No push: `QueueRemaining == 0` there means "unknown", not "exhausted", and appending would duplicate the client's own queue |
 | Duplicate stop report for the round's last item | The second report consumes nothing new but still licenses the boundary push (`AlreadyConsumed`), so the stream survives it |
 | Window narrowed to a single `Episode` | Extended to two ids when another candidate exists (decision 7.16); skipped only when there is no second candidate |
+| Round boundary (last item of the round completed) | The new round's whole window is pushed, including the item that just stopped: nothing is playing at a stop, and excluding it would leave the round one item short (decision 7.14) |
 | Multi-user playlist | Only the session's mapped user is pushed |
 | Playlist switched to `Normal order` mid-playback | Existing bail in `ConsumeAsync` also stops pushes |
 | Server shutdown | `_cts` cancellation propagates; `ObjectDisposedException` from disposed sender is caught and logged |

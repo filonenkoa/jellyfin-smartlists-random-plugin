@@ -46,6 +46,26 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
         private bool _disposed;
 
         /// <summary>
+        /// How long the end-of-queue push waits before sending. The client is still tearing down its
+        /// player when it reports the stop that ended the queue; a play command that arrives inside
+        /// that window is resolved and then discarded with the teardown, so the stream silently dies
+        /// at the round boundary. Waiting lets the client become idle, after which the append is
+        /// accepted and playback restarts (spec 9).
+        /// </summary>
+        private static readonly TimeSpan EndOfQueueSettleDelay = TimeSpan.FromSeconds(2);
+
+        /// <summary>
+        /// How long a boundary push waits before checking whether the session actually started and,
+        /// if it is still idle, repeating the command. Jellyfin Web can drop a play command that
+        /// arrives while it switches from its player to the details page, leaving the session idle
+        /// with the new round queued but not playing.
+        /// </summary>
+        private static readonly TimeSpan EndOfQueueRetryDelay = TimeSpan.FromSeconds(2);
+
+        /// <summary>The number of times a boundary push is repeated while the session stays idle.</summary>
+        private const int EndOfQueueRetryCount = 2;
+
+        /// <summary>
         /// The round-based playlists of the last successful store read. A failed read only rules the
         /// push out, so consumption falls back to this snapshot; the snapshot is replaced as a whole,
         /// which keeps concurrent events on a consistent list.
@@ -255,6 +275,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
 
                 var inSyncPlayGroup = IsInSyncPlayGroup(targets.User.Id);
 
+                var pushes = new List<(SmartPlaylistDto Dto, ShuffleConsumeResult Result)>();
                 foreach (var (dto, result) in sessionResults)
                 {
                     // Only a round item that this stop consumed, or that this round already consumed,
@@ -277,9 +298,27 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
                             targets.User.Id);
                     }
 
+                    pushes.Add((dto, result));
+                }
+
+                if (pushes.Count == 0)
+                {
+                    return;
+                }
+
+                // Jellyfin Web is still tearing down the player while it handles the stop that ended the
+                // queue. A play command that arrives inside that window is resolved (the client fetches
+                // the ids) and then discarded when the teardown completes, so the stream silently dies
+                // at the boundary. Let the client become idle first: it then accepts the append and
+                // restarts playback (spec 9). This wait is once per stopped event, not per playlist.
+                await Task.Delay(EndOfQueueSettleDelay, _cts.Token).ConfigureAwait(false);
+
+                var delivered = new List<(SmartPlaylistDto Dto, ShuffleConsumeResult Result)>();
+                foreach (var (dto, result) in pushes)
+                {
                     try
                     {
-                        await PushAsync(
+                        var sent = await PushAsync(
                             pusher,
                             e.Session,
                             targets.Facts,
@@ -291,6 +330,11 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
                             ShufflePushTrigger.EndOfQueue,
                             startedItemIsUpcoming: true,
                             e.PlayedToCompletion).ConfigureAwait(false);
+
+                        if (sent)
+                        {
+                            delivered.Add((dto, result));
+                        }
                     }
                     catch (OperationCanceledException)
                     {
@@ -300,6 +344,54 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
                     catch (Exception ex)
                     {
                         _logger.LogWarning(ex, "Failed to continue shuffle playback for playlist '{PlaylistName}' after playback stopped; continuing with the remaining playlists.", dto.Name);
+                    }
+                }
+
+                if (delivered.Count == 0 || e.Session is null)
+                {
+                    return;
+                }
+
+                // A delivered command is not playback. Jellyfin Web can still discard it while it moves
+                // from its player to the details page, leaving the session idle with the new round
+                // queued but silent. Re-send the batch while the session stays idle; a session that is
+                // already playing - our batch or the user's own choice - ends the retries.
+                for (var attempt = 0; attempt < EndOfQueueRetryCount; attempt++)
+                {
+                    await Task.Delay(EndOfQueueRetryDelay, _cts.Token).ConfigureAwait(false);
+
+                    if (!IsSessionIdle(e.Session.Id))
+                    {
+                        return;
+                    }
+
+                    foreach (var (dto, result) in delivered)
+                    {
+                        try
+                        {
+                            await PushAsync(
+                                pusher,
+                                e.Session,
+                                targets.Facts,
+                                e.Item.Id,
+                                inSyncPlayGroup,
+                                dto,
+                                result.RoundNumber,
+                                result.Window,
+                                ShufflePushTrigger.EndOfQueue,
+                                startedItemIsUpcoming: true,
+                                e.PlayedToCompletion,
+                                forceRetry: true).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            // Server shutdown or cancellation: let the outer handler deal with it.
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex, "Failed to continue shuffle playback for playlist '{PlaylistName}' after playback stopped; continuing with the remaining playlists.", dto.Name);
+                        }
                     }
                 }
             }
@@ -407,7 +499,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
             return new SessionTargets(roundPlaylists, user, mapped, facts);
         }
 
-        private async Task PushAsync(
+        private async Task<bool> PushAsync(
             ShuffleQueuePusher pusher,
             SessionInfo? session,
             ShuffleSessionFacts facts,
@@ -418,12 +510,13 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
             IReadOnlyList<Guid> upcoming,
             ShufflePushTrigger trigger,
             bool startedItemIsUpcoming,
-            bool playedToCompletion)
+            bool playedToCompletion,
+            bool forceRetry = false)
         {
             if (session is null)
             {
                 SkipPush(dto.Name, trigger, "the playback event carried no session to push into");
-                return;
+                return false;
             }
 
             // The stop path has already run ShuffleStopGate over these facts, so the decision here
@@ -431,10 +524,10 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
             if (!Guid.TryParse(dto.Id, out var playlistId))
             {
                 SkipPush(dto.Name, trigger, "the playlist identifier is invalid");
-                return;
+                return false;
             }
 
-            await pusher.PushAsync(
+            return await pusher.PushAsync(
                 new ShufflePushRequest(
                     session.Id,
                     playlistId,
@@ -448,8 +541,24 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
                     inSyncPlayGroup,
                     session.SupportsMediaControl,
                     startedItemIsUpcoming,
-                    playedToCompletion),
+                    playedToCompletion,
+                    forceRetry),
                 _cts.Token).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Whether the session exists and is not playing anything, which is the state in which a
+        /// boundary push must be repeated.
+        /// </summary>
+        /// <param name="sessionId">The session to look up.</param>
+        /// <returns><c>true</c> when the session is present and has no current item; <c>false</c> when it
+        /// is playing something or has disappeared.</returns>
+        private bool IsSessionIdle(string sessionId)
+        {
+            var session = _sessionManager?.Sessions
+                .FirstOrDefault(candidate => string.Equals(candidate.Id, sessionId, StringComparison.OrdinalIgnoreCase));
+
+            return session is not null && session.NowPlayingItem is null;
         }
 
         /// <summary>

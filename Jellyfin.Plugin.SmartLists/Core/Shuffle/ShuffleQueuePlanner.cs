@@ -32,7 +32,14 @@ namespace Jellyfin.Plugin.SmartLists.Core.Shuffle
                 return Skip("session is in a SyncPlay group");
             }
 
-            if (!input.SupportsMediaControl)
+            // Only a start needs the capability gate: it is about to drive a session that may have no
+            // player attached. A stop that ended the round's queue comes from a session that was
+            // playing our item seconds ago; Jellyfin Web drops the flag while its player is torn down
+            // but still accepts the append, so gating the boundary push on it silences the stream
+            // (live reproduction: round 4 ended, the push waited out the settle delay, then skipped
+            // with "session does not support media control"). An undeliverable send is still caught
+            // by the sender's delivery report (decision 7.11).
+            if (input.Trigger == ShufflePushTrigger.Start && !input.SupportsMediaControl)
             {
                 return Skip("session does not support media control");
             }
@@ -65,7 +72,12 @@ namespace Jellyfin.Plugin.SmartLists.Core.Shuffle
 
             // Rule 8: candidates are the round items the client will not play on its own,
             // in round order, deduplicated. AheadIds deliberately covers only what is still ahead,
-            // so the item that is playing now must be excluded separately.
+            // so the item that is playing now must be excluded separately. Only a start has an item
+            // playing: on a stop the reported item has already ended, and after a round reset it is
+            // an ordinary candidate of the new round. Excluding it there would leave the new round
+            // permanently one item short - the last item of the previous round would never be
+            // queued again, and the round itself would never complete.
+            var playingItemId = input.Trigger == ShufflePushTrigger.Start ? input.CurrentItemId : Guid.Empty;
             var ahead = new HashSet<Guid>(input.AheadIds ?? []);
             var pushed = input.AlreadyPushed ?? new HashSet<Guid>();
             var seen = new HashSet<Guid>();
@@ -73,7 +85,7 @@ namespace Jellyfin.Plugin.SmartLists.Core.Shuffle
 
             foreach (var itemId in input.Upcoming ?? [])
             {
-                if (itemId == input.CurrentItemId
+                if (itemId == playingItemId
                     || ahead.Contains(itemId)
                     || pushed.Contains(itemId)
                     || !seen.Add(itemId))

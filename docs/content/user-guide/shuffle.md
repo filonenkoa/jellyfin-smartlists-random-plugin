@@ -60,7 +60,7 @@ With **Keep playing after an item ends** on, the plugin adds the next unplayed i
 - **A queue that already ended** can be restarted: if the last item played to completion, the push starts playback again on the web client, which opens fullscreen. That is the intended endless behavior, and it cannot happen for a mid-item stop.
 
 !!! note "Who gets pushed to, and who does not"
-    Items are added only to sessions that accept media control, only for the user mapped to the playlist, and never to a session in a **SyncPlay** group — SyncPlay owns that queue. Clients that ignore remote-control commands, which includes some TV and mobile apps, keep their own queue end: playback there still stops after the last item the client loaded. A failed push never disturbs the round — consumption happens regardless, and the next playback event retries.
+    Items are added only for the user mapped to the playlist and never to a session in a **SyncPlay** group — SyncPlay owns that queue. A top-up also requires the session to accept media control. At a round boundary the push goes to the session that just played the last item: the web client briefly reports that it no longer accepts commands while it closes its player, so the plugin waits a moment and retries while the session stays idle. Clients that ignore remote-control commands, which includes some TV and mobile apps, keep their own queue end: playback there still stops after the last item the client loaded. A failed push never disturbs the round — consumption happens regardless, and the next playback event retries.
 
 ## Media Types
 
