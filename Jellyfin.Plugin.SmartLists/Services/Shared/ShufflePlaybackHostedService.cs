@@ -46,6 +46,13 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
         private bool _disposed;
 
         /// <summary>
+        /// The round-based playlists of the last successful store read. A failed read only rules the
+        /// push out, so consumption falls back to this snapshot; the snapshot is replaced as a whole,
+        /// which keeps concurrent events on a consistent list.
+        /// </summary>
+        private SmartPlaylistDto[] _lastRoundPlaylists = [];
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="ShufflePlaybackHostedService"/> class.
         /// </summary>
         /// <param name="serviceProvider">The service provider used to resolve Jellyfin services.</param>
@@ -148,6 +155,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
                             pusher,
                             e.Session,
                             targets.Facts,
+                            e.Item.Id,
                             inSyncPlayGroup,
                             dto,
                             upcoming.RoundNumber,
@@ -249,13 +257,24 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
 
                 foreach (var (dto, result) in sessionResults)
                 {
-                    // Only a round item that this stop actually consumed may extend the round: the
-                    // window of an unconsumed round is still the whole round, and pushing it for an
-                    // unrelated item would hijack the session.
-                    if (!ShuffleStopGate.ShouldPushOnStop(targets.Facts, result.Consumed, e.PlayedToCompletion, out var skipReason))
+                    // Only a round item that this stop consumed, or that this round already consumed,
+                    // may extend the round: the window of an untouched round is still the whole round,
+                    // and pushing it for an unrelated item would hijack the session. The already
+                    // consumed case covers the duplicate stop of the round's last item, which Jellyfin
+                    // reports when the session is torn down.
+                    if (!ShuffleStopGate.ShouldPushOnStop(targets.Facts, result.Consumed, result.AlreadyConsumed, e.PlayedToCompletion, out var skipReason))
                     {
                         SkipPush(dto.Name, ShufflePushTrigger.EndOfQueue, skipReason);
                         continue;
+                    }
+
+                    if (!result.Consumed)
+                    {
+                        _logger.LogDebug(
+                            "Shuffle item {ItemId} was already consumed from playlist '{PlaylistName}' for user {UserId}; continuing the round anyway.",
+                            e.Item.Id,
+                            dto.Name,
+                            targets.User.Id);
                     }
 
                     try
@@ -264,6 +283,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
                             pusher,
                             e.Session,
                             targets.Facts,
+                            e.Item.Id,
                             inSyncPlayGroup,
                             dto,
                             result.RoundNumber,
@@ -301,16 +321,41 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
         /// <param name="trigger">The trigger the caller is about to push with, for diagnostics.</param>
         /// <returns>The round-based playlists, the session user and the queue facts. Never null.</returns>
         /// <remarks>
-        /// Every reason that rules a push out is logged at <c>Information</c> so the Jellyfin log
-        /// explains why playback stopped on its own. The consumption fan-out over
-        /// <see cref="BuildUsers"/> still uses <see cref="SessionTargets.RoundPlaylists"/> when
-        /// the session itself is unusable.
+        /// <para>
+        /// Every reason that rules a push out is logged so the Jellyfin log explains why playback
+        /// stopped on its own. The consumption fan-out over <see cref="BuildUsers"/> still uses
+        /// <see cref="SessionTargets.RoundPlaylists"/> when the session itself is unusable.
+        /// </para>
+        /// <para>
+        /// The playlist read is a push concern only: a failure reports "no push target" instead of
+        /// throwing, and consumption falls back to the last successfully read round-based playlists,
+        /// so a transient store failure never loses a played item.
+        /// </para>
         /// </remarks>
         private async Task<SessionTargets> ResolveSessionTargetsAsync(SessionInfo? session, Guid itemId, ShufflePushTrigger trigger)
         {
-            var playlistStore = _serviceProvider.GetRequiredService<PlaylistStore>();
-            var playlists = await playlistStore.GetAllAsync().ConfigureAwait(false);
-            var roundPlaylists = playlists.Where(dto => dto.Enabled && dto.ShuffleMode == ShuffleMode.RoundBased).ToList();
+            List<SmartPlaylistDto> roundPlaylists;
+            try
+            {
+                var playlistStore = _serviceProvider.GetRequiredService<PlaylistStore>();
+                var playlists = await playlistStore.GetAllAsync().ConfigureAwait(false);
+                roundPlaylists = playlists.Where(dto => dto.Enabled && dto.ShuffleMode == ShuffleMode.RoundBased).ToList();
+                _lastRoundPlaylists = roundPlaylists.ToArray();
+            }
+            catch (Exception ex)
+            {
+                // A failed read only removes the push target: consumption still runs against the last
+                // snapshot, and ConsumeAsync re-reads the playlist itself before it changes any state.
+                roundPlaylists = _lastRoundPlaylists.ToList();
+                if (roundPlaylists.Count == 0)
+                {
+                    _logger.LogDebug(ex, "Failed to read the playlist configurations for the {Trigger} trigger; no shuffle target and no snapshot to consume from.", trigger);
+                    return new SessionTargets([], null, [], ShuffleSessionFacts.Extract(session?.NowPlayingQueue, itemId));
+                }
+
+                _logger.LogWarning(ex, "Failed to read the playlist configurations for the {Trigger} trigger; consuming against the last known round-based playlists and skipping the push.", trigger);
+                return new SessionTargets(roundPlaylists, null, [], ShuffleSessionFacts.Extract(session?.NowPlayingQueue, itemId));
+            }
 
             // Without a round-based playlist there is no shuffle decision to explain, so plain
             // playback stays quiet here.
@@ -366,6 +411,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
             ShuffleQueuePusher pusher,
             SessionInfo? session,
             ShuffleSessionFacts facts,
+            Guid currentItemId,
             bool inSyncPlayGroup,
             SmartPlaylistDto dto,
             int roundNumber,
@@ -396,6 +442,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
                     roundNumber,
                     trigger,
                     facts,
+                    currentItemId,
                     upcoming,
                     dto.ShuffleAutoContinue,
                     inSyncPlayGroup,
@@ -405,6 +452,18 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
                 _cts.Token).ConfigureAwait(false);
         }
 
+        /// <summary>
+        /// Reports why a push did not happen.
+        /// </summary>
+        /// <param name="playlistName">The playlist the push was meant for, or null when the session
+        /// itself was not a push target.</param>
+        /// <param name="trigger">The playback event that would have pushed.</param>
+        /// <param name="reason">The decision text.</param>
+        /// <remarks>
+        /// A playlist-scoped skip stays at <c>Information</c> - that is one of the three decisions the
+        /// log is meant to show. Session-level "not targeted" notes are routine on a household server
+        /// and stay at <c>Debug</c>.
+        /// </remarks>
         private void SkipPush(string? playlistName, ShufflePushTrigger trigger, string reason)
         {
             if (playlistName is not null)
@@ -413,7 +472,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Shared
                 return;
             }
 
-            _logger.LogInformation("Skipped shuffle push for the {Trigger} trigger: {Reason}.", trigger, reason);
+            _logger.LogDebug("Skipped shuffle push for the {Trigger} trigger: {Reason}.", trigger, reason);
         }
 
         /// <summary>

@@ -30,7 +30,7 @@ public class ShuffleServiceUpcomingTests
             MaxItems = maxItems
         };
 
-    private static ShuffleState RoundState(Guid playlistId, Guid userId, int roundNumber, Guid[] roundOrder, Guid[] played)
+    private static ShuffleState RoundState(Guid playlistId, Guid userId, int roundNumber, Guid[] roundOrder, Guid[] played, Guid? lastPlayed = null)
         => new()
         {
             PlaylistId = playlistId,
@@ -38,7 +38,8 @@ public class ShuffleServiceUpcomingTests
             RoundNumber = roundNumber,
             Candidates = roundOrder.Select(id => new ShuffleCandidate { ItemId = id, RuntimeTicks = TimeSpan.FromMinutes(10).Ticks }).ToList(),
             RoundOrder = roundOrder.ToList(),
-            Played = played.ToHashSet()
+            Played = played.ToHashSet(),
+            LastPlayedItemId = lastPlayed
         };
 
     [Fact]
@@ -167,6 +168,7 @@ public class ShuffleServiceUpcomingTests
             var result = await service.ConsumeAsync(RoundPlaylist(playlistId), UserWithId(userId), a, CancellationToken.None);
 
             Assert.True(result.Consumed);
+            Assert.False(result.AlreadyConsumed);
             Assert.Equal(2, result.RoundNumber);
             Assert.Equal(new[] { a }, result.Window);
         }
@@ -196,6 +198,39 @@ public class ShuffleServiceUpcomingTests
             var result = await service.ConsumeAsync(RoundPlaylist(playlistId), UserWithId(userId), Guid.NewGuid(), CancellationToken.None);
 
             Assert.False(result.Consumed);
+            Assert.False(result.AlreadyConsumed);
+            Assert.Equal(1, result.RoundNumber);
+            Assert.Equal(new[] { b }, result.Window);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Consume_ItemTheRoundAlreadyPlayed_ReportsAlreadyConsumed()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var fs = new PlaylistScanningFileSystem(new TestSmartListFileSystem(dir));
+            var store = new ShuffleStateStore(fs, NullLogger<ShuffleStateStore>.Instance);
+            var playlistStore = new PlaylistStore(fs, NullLogger<PlaylistStore>.Instance);
+            using var service = new ShuffleService(fs, store, playlistStore, null!, NullLogger<ShuffleService>.Instance);
+            var playlistId = Guid.NewGuid();
+            var userId = Guid.NewGuid();
+            var a = Guid.NewGuid();
+            var b = Guid.NewGuid();
+            await playlistStore.SaveAsync(RoundPlaylist(playlistId));
+            await store.SaveAsync(RoundState(playlistId, userId, 1, [a, b], [a], lastPlayed: a));
+
+            // Jellyfin can report the same stop twice. The second event changed nothing, but the item
+            // is the one this round last recorded, which is what the boundary gate needs to know.
+            var result = await service.ConsumeAsync(RoundPlaylist(playlistId), UserWithId(userId), a, CancellationToken.None);
+
+            Assert.False(result.Consumed);
+            Assert.True(result.AlreadyConsumed);
             Assert.Equal(1, result.RoundNumber);
             Assert.Equal(new[] { b }, result.Window);
         }

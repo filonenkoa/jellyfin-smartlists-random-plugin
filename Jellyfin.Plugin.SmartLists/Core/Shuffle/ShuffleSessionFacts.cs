@@ -47,8 +47,10 @@ namespace Jellyfin.Plugin.SmartLists.Core.Shuffle
                 }
             }
 
-            var aheadIds = currentIndex < 0
-                ? queueIds
+            // A copy keeps QueueIds and AheadIds independent objects: callers may sort or filter one
+            // of them, and an aliased list would silently change the other.
+            IReadOnlyList<Guid> aheadIds = currentIndex < 0
+                ? queueIds.ToArray()
                 : queueIds.Skip(currentIndex + 1).ToList();
 
             return new ShuffleSessionFacts(queueIds, aheadIds, aheadIds.Count);

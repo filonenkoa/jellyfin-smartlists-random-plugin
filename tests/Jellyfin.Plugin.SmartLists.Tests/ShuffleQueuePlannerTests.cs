@@ -9,6 +9,7 @@ public class ShuffleQueuePlannerTests
         ShufflePushTrigger trigger = ShufflePushTrigger.Start,
         IReadOnlyList<Guid>? upcoming = null,
         IReadOnlyList<Guid>? aheadIds = null,
+        Guid currentItemId = default,
         IReadOnlySet<Guid>? alreadyPushed = null,
         int queueRemaining = 0,
         int queueReported = 1,
@@ -23,6 +24,7 @@ public class ShuffleQueuePlannerTests
             trigger,
             upcoming ?? [],
             aheadIds ?? [],
+            currentItemId,
             alreadyPushed ?? new HashSet<Guid>(),
             queueRemaining,
             queueReported,
@@ -175,6 +177,42 @@ public class ShuffleQueuePlannerTests
             alreadyPushed: new HashSet<Guid> { b }));
 
         Assert.Equal(new[] { c }, plan.ItemIds);
+    }
+
+    [Fact]
+    public void Plan_StartTrigger_ExcludesCurrentlyPlayingItem()
+    {
+        var current = Guid.NewGuid();
+        var next = Guid.NewGuid();
+
+        // The item that just started is still unplayed - consumption happens on stop - and it is not
+        // ahead of itself, so only an explicit exclusion keeps the top-up from queueing it a second
+        // time. Its duplicate is what stops the queue from ever reaching the round boundary.
+        var plan = ShuffleQueuePlanner.Plan(Input(
+            upcoming: [current, next],
+            currentItemId: current,
+            queueRemaining: 0,
+            queueReported: 1));
+
+        Assert.Equal(new[] { next }, plan.ItemIds);
+        Assert.Null(plan.SkipReason);
+    }
+
+    [Fact]
+    public void Plan_EndOfQueue_ExcludesCurrentlyPlayingItem()
+    {
+        var current = Guid.NewGuid();
+        var next = Guid.NewGuid();
+
+        // The stop of the last queue item reports a window that still contains the item just played:
+        // the new batch must start after it.
+        var plan = ShuffleQueuePlanner.Plan(Input(
+            trigger: ShufflePushTrigger.EndOfQueue,
+            upcoming: [current, next],
+            currentItemId: current));
+
+        Assert.Equal(new[] { next }, plan.ItemIds);
+        Assert.Null(plan.SkipReason);
     }
 
     [Fact]

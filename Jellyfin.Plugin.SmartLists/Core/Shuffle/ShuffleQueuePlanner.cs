@@ -64,7 +64,8 @@ namespace Jellyfin.Plugin.SmartLists.Core.Shuffle
             }
 
             // Rule 8: candidates are the round items the client will not play on its own,
-            // in round order, deduplicated. AheadIds deliberately covers only what is still ahead.
+            // in round order, deduplicated. AheadIds deliberately covers only what is still ahead,
+            // so the item that is playing now must be excluded separately.
             var ahead = new HashSet<Guid>(input.AheadIds ?? []);
             var pushed = input.AlreadyPushed ?? new HashSet<Guid>();
             var seen = new HashSet<Guid>();
@@ -72,7 +73,10 @@ namespace Jellyfin.Plugin.SmartLists.Core.Shuffle
 
             foreach (var itemId in input.Upcoming ?? [])
             {
-                if (ahead.Contains(itemId) || pushed.Contains(itemId) || !seen.Add(itemId))
+                if (itemId == input.CurrentItemId
+                    || ahead.Contains(itemId)
+                    || pushed.Contains(itemId)
+                    || !seen.Add(itemId))
                 {
                     continue;
                 }

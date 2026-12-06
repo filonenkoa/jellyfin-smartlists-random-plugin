@@ -18,7 +18,10 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
     /// <param name="PlaylistName">The playlist name, used for diagnostics only.</param>
     /// <param name="RoundNumber">The round the upcoming items belong to. A new number clears the session's ledger.</param>
     /// <param name="Trigger">The playback event that triggered the push.</param>
-    /// <param name="Facts">The session's queue facts relative to the item currently playing.</param>
+    /// <param name="Facts">The session queue facts relative to the item currently playing.</param>
+    /// <param name="CurrentItemId">The item the session is playing right now. It is never queued again:
+    /// consumption happens on stop, so the item that just started is still in <paramref name="Upcoming"/>
+    /// and <see cref="ShuffleSessionFacts.AheadIds"/> does not cover it.</param>
     /// <param name="Upcoming">The unplayed items of the current round, in round order.</param>
     /// <param name="AutoContinueEnabled">Whether the playlist keeps playing on its own.</param>
     /// <param name="InSyncPlayGroup">Whether the session's user belongs to a SyncPlay group.</param>
@@ -32,6 +35,7 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
         int RoundNumber,
         ShufflePushTrigger Trigger,
         ShuffleSessionFacts Facts,
+        Guid CurrentItemId,
         IReadOnlyList<Guid> Upcoming,
         bool AutoContinueEnabled,
         bool InSyncPlayGroup,
@@ -44,10 +48,18 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
     /// what has already been sent in the current round so a round is never queued twice.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// The decision itself belongs to <see cref="ShuffleQueuePlanner"/>; this class only adds the
     /// memory the planner cannot hold, plus the send. Identifiers are recorded after a delivered send
     /// only, so a failed or undelivered push is retried on the next playback event. Every step is
     /// serialized per session and playlist, and nothing escapes as an exception.
+    /// </para>
+    /// <para>
+    /// A gate lives as long as it is needed: it is claimed before its semaphore is awaited, so a
+    /// ledger trim can never hand a second event a fresh gate while a push is still inside its own.
+    /// Gates that have neither a ledger entry nor a claimed push are removed and disposed, which keeps
+    /// the bookkeeping bounded for sessions whose pushes keep being skipped.
+    /// </para>
     /// </remarks>
     public sealed class ShuffleQueuePusher
     {
@@ -60,11 +72,19 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
         /// <summary>The maximum number of sessions to remember. Beyond it the least recently used are dropped.</summary>
         public const int MaxTrackedSessions = 100;
 
+        // Jellyfin only expands a request of exactly one item, so a second candidate is enough to
+        // keep a cartoons playlist moving instead of stalling the stream on a single episode.
+        private const int EpisodeExtensionBatchSize = 2;
+
         private readonly IPlayCommandSender _sender;
         private readonly Func<Guid, bool> _isEpisode;
         private readonly ILogger<ShuffleQueuePusher> _logger;
         private readonly ConcurrentDictionary<string, LedgerEntry> _ledger = new();
-        private readonly ConcurrentDictionary<string, SemaphoreSlim> _gates = new();
+        private readonly ConcurrentDictionary<string, PushGate> _gates = new();
+
+        // Guards the gate dictionary itself: claiming and pruning must not interleave, or a pruned
+        // gate could be handed to a push that then runs concurrently with another one.
+        private readonly object _gateBookkeeping = new();
 
         /// <summary>
         /// Initializes a new instance of the <see cref="ShuffleQueuePusher"/> class.
@@ -95,14 +115,25 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
         /// </remarks>
         public async Task<bool> PushAsync(ShufflePushRequest request, CancellationToken cancellationToken)
         {
+            var key = string.Empty;
+            PushGate? gate = null;
+            var claimed = false;
             var acquired = false;
-            SemaphoreSlim? gate = null;
 
             try
             {
-                var key = LedgerKey(request.SessionId, request.PlaylistId);
-                gate = _gates.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
-                await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                key = LedgerKey(request.SessionId, request.PlaylistId);
+
+                // The claim happens under the bookkeeping lock, so a pruner can never see this key
+                // as unused while the push is about to enter, or after it entered, its gate.
+                lock (_gateBookkeeping)
+                {
+                    gate = _gates.GetOrAdd(key, static _ => new PushGate());
+                    gate.Claim();
+                    claimed = true;
+                }
+
+                await gate.Semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
                 acquired = true;
 
                 return await PushWithinGateAsync(request, key, cancellationToken).ConfigureAwait(false);
@@ -119,15 +150,25 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
             finally
             {
                 // A cancelled wait owns nothing, so releasing would open the gate for two pushes.
-                if (acquired && gate is not null)
+                if (acquired)
                 {
-                    gate.Release();
+                    gate?.Semaphore.Release();
+                }
+
+                if (claimed)
+                {
+                    gate?.Unclaim();
+                }
+
+                if (claimed && gate is not null)
+                {
+                    PruneGate(key);
                 }
             }
         }
 
         private static string LedgerKey(string sessionId, Guid playlistId)
-            => $"{sessionId:N}:{playlistId:N}";
+            => $"{sessionId}:{playlistId:N}";
 
         private static string SafeSessionId(ShufflePushRequest request)
             => request?.SessionId ?? "unknown";
@@ -142,10 +183,11 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
         {
             var alreadyPushed = LoadLedger(key, request.RoundNumber);
 
-            var plan = ShuffleQueuePlanner.Plan(new ShuffleQueuePlanInput(
+            var input = new ShuffleQueuePlanInput(
                 request.Trigger,
                 request.Upcoming,
                 request.Facts.AheadIds,
+                request.CurrentItemId,
                 alreadyPushed,
                 request.Facts.QueueRemaining,
                 request.Facts.QueueIds.Count,
@@ -155,7 +197,9 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
                 request.InSyncPlayGroup,
                 request.SupportsMediaControl,
                 request.StartedItemIsUpcoming,
-                request.PlayedToCompletion));
+                request.PlayedToCompletion);
+
+            var plan = ShuffleQueuePlanner.Plan(input);
 
             if (plan.SkipReason is not null)
             {
@@ -167,40 +211,52 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
             }
 
             // Jellyfin replaces a one-item request whose item is an episode with the rest of the
-            // series, so the pushed item would not play in shuffle order. Two or more items are sent
-            // as requested. The lookup can fail, so it stays inside the guarded region of PushAsync.
+            // series, so the pushed item would not play in shuffle order. Rather than dropping the
+            // batch, ask for a second candidate: cartoons playlists regularly narrow to one episode,
+            // and skipping them would stall the stream. Two or more items are sent as requested.
+            // The lookup can fail, so it stays inside the guarded region of PushAsync.
             if (plan.ItemIds.Count == 1 && _isEpisode(plan.ItemIds[0]))
             {
-                _logger.LogInformation(
-                    "Skipped shuffle push for playlist '{PlaylistName}': single-episode batch would be expanded by Jellyfin.",
-                    request.PlaylistName);
-                return false;
+                plan = ShuffleQueuePlanner.Plan(input with { BatchSize = EpisodeExtensionBatchSize });
+
+                if (plan.ItemIds.Count < EpisodeExtensionBatchSize)
+                {
+                    _logger.LogInformation(
+                        "Skipped shuffle push for playlist '{PlaylistName}': single-episode batch would be expanded by Jellyfin.",
+                        request.PlaylistName);
+                    return false;
+                }
             }
 
             var delivered = await _sender
                 .SendAsync(request.SessionId, plan.ItemIds, PlayCommand.PlayLast, cancellationToken)
                 .ConfigureAwait(false);
 
+            // Any attempt that reached the send marks the entry as recently used, delivered or not: a
+            // session that is playing but whose sends are not delivered must stay in the ledger, so
+            // the trim does not evict its dedup memory first and re-push already played items.
+            var merged = new HashSet<Guid>(alreadyPushed);
+            if (delivered)
+            {
+                foreach (var itemId in plan.ItemIds)
+                {
+                    merged.Add(itemId);
+                }
+            }
+
+            _ledger[key] = new LedgerEntry(request.RoundNumber, merged, DateTime.UtcNow);
+            TrimLedger();
+
             if (!delivered)
             {
-                // Nothing entered the queue, so nothing is recorded and the next event retries the batch.
+                // Nothing entered the queue, so the ids are not remembered and the next event retries
+                // the batch; the recency bump above keeps the session in the ledger meanwhile.
                 _logger.LogInformation(
                     "Skipped shuffle push for playlist '{PlaylistName}': session {SessionId} reported no delivery.",
                     request.PlaylistName,
                     request.SessionId);
                 return false;
             }
-
-            // Merged rather than overwritten: a concurrent round-2 event must not drop the identifiers
-            // this round already pushed.
-            var merged = new HashSet<Guid>(alreadyPushed);
-            foreach (var itemId in plan.ItemIds)
-            {
-                merged.Add(itemId);
-            }
-
-            _ledger[key] = new LedgerEntry(request.RoundNumber, merged, DateTime.UtcNow);
-            TrimLedger();
 
             _logger.LogInformation(
                 "Pushed {Count} shuffle items to session {SessionId} for playlist '{PlaylistName}'.",
@@ -228,26 +284,105 @@ namespace Jellyfin.Plugin.SmartLists.Services.Playlists
             var excess = _ledger.Count - MaxTrackedSessions;
             if (excess <= 0)
             {
+                PruneStaleGates();
                 return;
             }
 
-            foreach (var pair in _ledger
-                .OrderBy(entry => entry.Value.LastUsedUtc)
-                .ThenBy(entry => entry.Key, StringComparer.Ordinal)
-                .Take(excess)
-                .ToList())
+            lock (_gateBookkeeping)
             {
-                _ledger.TryRemove(pair.Key, out _);
-            }
+                foreach (var pair in _ledger
+                    .OrderBy(entry => entry.Value.LastUsedUtc)
+                    .ThenBy(entry => entry.Key, StringComparer.Ordinal)
+                    .Where(entry => !IsInFlight(entry.Key))
+                    .Take(excess)
+                    .ToList())
+                {
+                    _ledger.TryRemove(pair.Key, out _);
+                }
 
-            // A gate is only needed while its ledger entry exists; dropping stale gates keeps the
-            // per-session bookkeeping bounded as well.
-            foreach (var gate in _gates.Where(entry => !_ledger.ContainsKey(entry.Key)).ToList())
-            {
-                _gates.TryRemove(gate.Key, out _);
+                PruneStaleGatesLocked();
             }
         }
 
+        /// <summary>
+        /// Drops the gate of a single key once that key has neither a ledger entry nor a claimed push.
+        /// </summary>
+        /// <param name="key">The ledger key whose gate may be retired.</param>
+        private void PruneGate(string key)
+        {
+            lock (_gateBookkeeping)
+            {
+                if (_ledger.ContainsKey(key)
+                    || !_gates.TryGetValue(key, out var gate)
+                    || gate.InFlight > 0)
+                {
+                    return;
+                }
+
+                _gates.TryRemove(key, out _);
+                gate.Semaphore.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Drops every gate that no longer has a ledger entry and no claimed push.
+        /// </summary>
+        private void PruneStaleGates()
+        {
+            lock (_gateBookkeeping)
+            {
+                PruneStaleGatesLocked();
+            }
+        }
+
+        private void PruneStaleGatesLocked()
+        {
+            foreach (var entry in _gates.Where(pair => !_ledger.ContainsKey(pair.Key) && pair.Value.InFlight == 0).ToList())
+            {
+                if (_gates.TryRemove(entry.Key, out var gate))
+                {
+                    gate.Semaphore.Dispose();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Reports whether a key owns a push that has claimed its gate but has not finished yet.
+        /// </summary>
+        /// <param name="key">The ledger key to inspect.</param>
+        /// <returns><c>true</c> when a push is inside or about to enter the key's gate.</returns>
+        private bool IsInFlight(string key)
+        {
+            // Only reachable under the bookkeeping lock, where claims are made as well.
+            return _gates.TryGetValue(key, out var gate) && gate.InFlight > 0;
+        }
+
         private sealed record LedgerEntry(int RoundNumber, HashSet<Guid> Pushed, DateTime LastUsedUtc);
+
+        /// <summary>
+        /// The per-key serialization gate, plus the number of pushes that have claimed it.
+        /// </summary>
+        /// <remarks>
+        /// The claim outlives the wait, so pruning can tell "nobody is using this" from "a push is
+        /// queued behind the semaphore".
+        /// </remarks>
+        private sealed class PushGate
+        {
+            private int _inFlight;
+
+            /// <summary>The semaphore that serializes the pushes of one session and playlist.</summary>
+            public SemaphoreSlim Semaphore { get; } = new(1, 1);
+
+            /// <summary>The number of pushes that have claimed this gate and not finished.</summary>
+            public int InFlight => Volatile.Read(ref _inFlight);
+
+            /// <summary>Registers a push that is about to wait on, or holds, the semaphore.</summary>
+            public void Claim()
+                => Interlocked.Increment(ref _inFlight);
+
+            /// <summary>Removes the registration of a finished push.</summary>
+            public void Unclaim()
+                => Interlocked.Decrement(ref _inFlight);
+        }
     }
 }

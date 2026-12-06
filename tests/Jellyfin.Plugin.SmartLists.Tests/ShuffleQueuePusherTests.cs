@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Jellyfin.Plugin.SmartLists.Core.Shuffle;
 using Jellyfin.Plugin.SmartLists.Services.Playlists;
 using MediaBrowser.Model.Session;
@@ -8,6 +9,9 @@ namespace Jellyfin.Plugin.SmartLists.Tests;
 
 public class ShuffleQueuePusherTests
 {
+    private static List<QueueItem> QueueOf(IEnumerable<Guid> itemIds)
+        => itemIds.Select(id => new QueueItem { Id = id }).ToList();
+
     private static ShufflePushRequest Request(
         string sessionId,
         Guid playlistId,
@@ -15,14 +19,20 @@ public class ShuffleQueuePusherTests
         int roundNumber = 1,
         ShufflePushTrigger trigger = ShufflePushTrigger.EndOfQueue,
         IReadOnlyList<Guid>? aheadIds = null,
+        Guid currentItemId = default,
         bool autoContinueEnabled = true,
         bool inSyncPlayGroup = false,
         bool supportsMediaControl = true,
         bool startedItemIsUpcoming = true,
         bool playedToCompletion = true)
     {
+        var current = currentItemId == Guid.Empty ? Guid.NewGuid() : currentItemId;
         var ahead = aheadIds ?? [];
-        var queue = ahead.ToList();
+
+        // A session reports the items it has already played, the item it is playing now and the items
+        // still ahead of it, so the reported queue is larger than what is left to play.
+        var queue = new List<Guid> { Guid.NewGuid(), current };
+        queue.AddRange(ahead);
 
         return new ShufflePushRequest(
             sessionId,
@@ -30,7 +40,8 @@ public class ShuffleQueuePusherTests
             "Test Playlist",
             roundNumber,
             trigger,
-            new ShuffleSessionFacts(queue, ahead, ahead.Count),
+            ShuffleSessionFacts.Extract(QueueOf(queue), current),
+            current,
             upcoming,
             autoContinueEnabled,
             inSyncPlayGroup,
@@ -122,6 +133,42 @@ public class ShuffleQueuePusherTests
     }
 
     [Fact]
+    public async Task Push_ExcludesTheCurrentlyPlayingItem()
+    {
+        var sender = new FakePlayCommandSender();
+        var pusher = CreatePusher(sender, _ => false);
+        var playlistId = Guid.NewGuid();
+        var current = Guid.NewGuid();
+        var a = Guid.NewGuid();
+        var b = Guid.NewGuid();
+        var c = Guid.NewGuid();
+
+        // The queue holds the playing item and two ahead of it, while the round window still lists the
+        // playing item as unplayed because consumption happens on stop: only it may be pushed.
+        var facts = ShuffleSessionFacts.Extract(QueueOf([current, a, b]), current);
+        var request = new ShufflePushRequest(
+            "session-1",
+            playlistId,
+            "Test Playlist",
+            1,
+            ShufflePushTrigger.Start,
+            facts,
+            current,
+            [current, a, b, c],
+            AutoContinueEnabled: true,
+            InSyncPlayGroup: false,
+            SupportsMediaControl: true,
+            StartedItemIsUpcoming: true,
+            PlayedToCompletion: false);
+
+        var sent = await pusher.PushAsync(request, CancellationToken.None);
+
+        Assert.True(sent);
+        var call = Assert.Single(sender.Calls);
+        Assert.Equal(new[] { c }, call.ItemIds);
+    }
+
+    [Fact]
     public async Task Push_SingleEpisode_SkipsAndRecordsNothing()
     {
         var sender = new FakePlayCommandSender();
@@ -150,6 +197,25 @@ public class ShuffleQueuePusherTests
         Assert.True(sent);
         var call = Assert.Single(sender.Calls);
         Assert.Equal(new[] { a, b }, call.ItemIds);
+    }
+
+    [Fact]
+    public async Task Push_EpisodeWithAnotherCandidate_SendsBoth()
+    {
+        var sender = new FakePlayCommandSender();
+        var pusher = CreatePusher(sender, _ => true);
+        var episode = Guid.NewGuid();
+        var other = Guid.NewGuid();
+
+        // A cartoons playlist must not stall on a single episode when the round has another item:
+        // Jellyfin only expands a request of exactly one identifier.
+        var sent = await pusher.PushAsync(
+            Request("session-1", Guid.NewGuid(), [episode, other]),
+            CancellationToken.None);
+
+        Assert.True(sent);
+        var call = Assert.Single(sender.Calls);
+        Assert.Equal(new[] { episode, other }, call.ItemIds);
     }
 
     [Fact]
@@ -227,6 +293,81 @@ public class ShuffleQueuePusherTests
     }
 
     [Fact]
+    public async Task Push_GateSurvivesLedgerTrimWhilePushIsInFlight()
+    {
+        var sender = new FakePlayCommandSender();
+        var pusher = CreatePusher(sender, _ => false);
+        var playlistId = Guid.NewGuid();
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid() };
+
+        // Fill the ledger so the next delivered push trims it.
+        for (var i = 0; i < 100; i++)
+        {
+            await Task.Delay(2);
+            await pusher.PushAsync(Request($"session-{i}", playlistId, new[] { Guid.NewGuid() }), CancellationToken.None);
+        }
+
+        // The live push is inside its gate and parked in the send, so it has no ledger entry yet.
+        sender.Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        sender.BlockSessionId = "session-live";
+        sender.Block = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var live = pusher.PushAsync(Request("session-live", playlistId, ids), CancellationToken.None);
+        await sender.Started.Task;
+
+        // Another session now exceeds the tracked limit and trims the ledger, which also prunes gates.
+        Assert.True(await pusher.PushAsync(Request("session-trim", playlistId, new[] { Guid.NewGuid() }), CancellationToken.None));
+
+        // The second event of the live session must queue behind the in-flight push. A gate that the
+        // trim dropped would hand it a fresh semaphore and send the same batch twice.
+        var second = pusher.PushAsync(Request("session-live", playlistId, ids), CancellationToken.None);
+        await Task.Delay(50);
+        Assert.Single(sender.Attempts, call => call.SessionId == "session-live");
+
+        sender.Block!.SetResult();
+        Assert.True(await live);
+        Assert.False(await second);
+        Assert.Single(sender.Attempts, call => call.SessionId == "session-live");
+        Assert.Single(sender.Calls, call => call.SessionId == "session-live");
+        Assert.Equal(1, sender.MaxInFlightBySession["session-live"]);
+    }
+
+    [Fact]
+    public async Task Push_ActiveSessionKeepsItsLedgerWhileItOnlySkips()
+    {
+        var sender = new FakePlayCommandSender();
+        var pusher = CreatePusher(sender, _ => false);
+        var playlistId = Guid.NewGuid();
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid() };
+
+        Assert.True(await pusher.PushAsync(Request("session-keep", playlistId, ids), CancellationToken.None));
+
+        // Half of the tracked sessions are newer than the active one.
+        for (var i = 0; i < 50; i++)
+        {
+            await Task.Delay(2);
+            await pusher.PushAsync(Request($"session-{i}", playlistId, new[] { Guid.NewGuid() }), CancellationToken.None);
+        }
+
+        // The session is still playing: a send attempt that is not delivered records nothing, but it
+        // keeps the entry recent so the trim does not evict its dedup memory first.
+        sender.Delivered = false;
+        Assert.False(await pusher.PushAsync(Request("session-keep", playlistId, new[] { Guid.NewGuid() }), CancellationToken.None));
+
+        for (var i = 50; i < 100; i++)
+        {
+            await Task.Delay(2);
+            await pusher.PushAsync(Request($"session-{i}", playlistId, new[] { Guid.NewGuid() }), CancellationToken.None);
+        }
+
+        sender.Delivered = true;
+
+        // The remembered identifiers are still remembered, so they are not queued a second time.
+        Assert.False(await pusher.PushAsync(Request("session-keep", playlistId, ids), CancellationToken.None));
+        Assert.Equal(1, sender.Calls.Count(call => call.ItemIds.Contains(ids[0])));
+    }
+
+    [Fact]
     public async Task Push_LedgerTrimsLeastRecentlyUsedBeyond100Sessions()
     {
         var sender = new FakePlayCommandSender();
@@ -256,9 +397,14 @@ public class ShuffleQueuePusherTests
 
     private sealed class FakePlayCommandSender : IPlayCommandSender
     {
+        private readonly object _sync = new();
+        private readonly ConcurrentDictionary<string, int> _inFlightBySession = new();
         private int _inFlight;
 
         public List<(string SessionId, IReadOnlyList<Guid> ItemIds, PlayCommand Command)> Calls { get; } = [];
+
+        /// <summary>Every send that entered the sender, including the ones still parked or failed.</summary>
+        public List<(string SessionId, IReadOnlyList<Guid> ItemIds, PlayCommand Command)> Attempts { get; } = [];
 
         public Exception? Failure { get; set; }
 
@@ -267,6 +413,16 @@ public class ShuffleQueuePusherTests
         public bool Slow { get; set; }
 
         public int MaxInFlight { get; private set; }
+
+        /// <summary>Signalled once a send has been entered, so a test can park it there.</summary>
+        public TaskCompletionSource? Started { get; set; }
+
+        /// <summary>The session whose send waits for <see cref="Block"/>, so trimming overlaps it.</summary>
+        public string? BlockSessionId { get; set; }
+
+        public TaskCompletionSource? Block { get; set; }
+
+        public ConcurrentDictionary<string, int> MaxInFlightBySession { get; } = new();
 
         public async Task<bool> SendAsync(
             string sessionId,
@@ -280,6 +436,16 @@ public class ShuffleQueuePusherTests
                 MaxInFlight = inFlight;
             }
 
+            var sessionInFlight = _inFlightBySession.AddOrUpdate(sessionId, 1, (_, value) => value + 1);
+            MaxInFlightBySession.AddOrUpdate(sessionId, sessionInFlight, (_, best) => best >= sessionInFlight ? best : sessionInFlight);
+
+            lock (_sync)
+            {
+                Attempts.Add((sessionId, itemIds.ToList(), command));
+            }
+
+            Started?.TrySetResult();
+
             try
             {
                 if (Slow)
@@ -289,7 +455,15 @@ public class ShuffleQueuePusherTests
                     await Task.Yield();
                 }
 
-                Calls.Add((sessionId, itemIds.ToList(), command));
+                if (BlockSessionId == sessionId && Block is not null)
+                {
+                    await Block.Task;
+                }
+
+                lock (_sync)
+                {
+                    Calls.Add((sessionId, itemIds.ToList(), command));
+                }
 
                 if (Failure is not null)
                 {
@@ -301,6 +475,7 @@ public class ShuffleQueuePusherTests
             finally
             {
                 Interlocked.Decrement(ref _inFlight);
+                _inFlightBySession.AddOrUpdate(sessionId, 0, (_, value) => value - 1);
             }
         }
     }

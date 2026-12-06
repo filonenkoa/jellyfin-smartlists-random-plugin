@@ -23,6 +23,11 @@ namespace Jellyfin.Plugin.SmartLists.Core.Shuffle
     /// <param name="AheadIds">The identifiers the client will still play after the current item. Only the part
     /// of the reported queue <em>after</em> the current item: filtering against the whole queue would drop a
     /// new round exactly at the round boundary.</param>
+    /// <param name="CurrentItemId">The identifier the session is playing right now, never queued again.
+    /// Consumption happens on stop, so the item that just started is still part of
+    /// <paramref name="Upcoming"/> and <paramref name="AheadIds"/> does not cover it: without this the
+    /// top-up would re-queue the playing item and its duplicate would keep the queue from ever
+    /// reaching the exhausted state the round boundary waits for.</param>
     /// <param name="AlreadyPushed">Identifiers already pushed to this session in this round.</param>
     /// <param name="QueueRemaining">The number of items still to play, i.e. <paramref name="AheadIds"/>.Count.</param>
     /// <param name="QueueReported">The total number of identifiers in the session queue snapshot. Zero means the
@@ -38,6 +43,7 @@ namespace Jellyfin.Plugin.SmartLists.Core.Shuffle
         ShufflePushTrigger Trigger,
         IReadOnlyList<Guid> Upcoming,
         IReadOnlyList<Guid> AheadIds,
+        Guid CurrentItemId,
         IReadOnlySet<Guid> AlreadyPushed,
         int QueueRemaining,
         int QueueReported,
