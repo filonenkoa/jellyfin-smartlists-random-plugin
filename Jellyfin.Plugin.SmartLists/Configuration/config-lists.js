@@ -261,6 +261,7 @@
                 // Only set Public for single-user playlists (multi-user playlists are always private)
                 playlistDto.Public = userIds.length === 1 ? isPublic : false;
                 playlistDto.ShuffleMode = SmartLists.getElementValue(page, '#playlistShuffleMode', 'None');
+                playlistDto.ShuffleAutoContinue = SmartLists.getElementChecked(page, '#playlistShuffleAutoContinue', true);
             }
 
             // Add similarity comparison fields if specified
@@ -616,6 +617,7 @@
                 if (shuffleModeElement) {
                     shuffleModeElement.value = playlist.ShuffleMode || 'None';
                 }
+                SmartLists.setElementChecked(page, '#playlistShuffleAutoContinue', playlist.ShuffleAutoContinue !== false);
 
                 // Set media types
                 // Set flag to skip change event handlers while we programmatically set checkbox states
@@ -881,6 +883,7 @@
                 if (shuffleModeElement) {
                     shuffleModeElement.value = playlist.ShuffleMode || 'None';
                 }
+                SmartLists.setElementChecked(page, '#playlistShuffleAutoContinue', playlist.ShuffleAutoContinue !== false);
 
                 // Store media types to set later (after all updates are complete)
                 const clonedMediaTypes = playlist.MediaTypes && playlist.MediaTypes.length > 0 ? playlist.MediaTypes : [];

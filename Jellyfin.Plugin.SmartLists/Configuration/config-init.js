@@ -399,6 +399,7 @@
         const defaultMaxPlayTimeMinutes = config.DefaultMaxPlayTimeMinutes !== undefined && config.DefaultMaxPlayTimeMinutes !== null ? config.DefaultMaxPlayTimeMinutes : 0;
         SmartLists.setElementValue(page, '#playlistMaxPlayTimeMinutes', defaultMaxPlayTimeMinutes);
         SmartLists.setElementValue(page, '#playlistShuffleMode', 'None');
+        SmartLists.setElementChecked(page, '#playlistShuffleAutoContinue', true);
 
         // Set default auto refresh mode
         SmartLists.setElementValue(page, '#autoRefreshMode', config.DefaultAutoRefresh || 'OnLibraryChanges');
@@ -446,6 +447,7 @@
         SmartLists.setElementValue(page, '#playlistMaxItems', 500);
         SmartLists.setElementValue(page, '#playlistMaxPlayTimeMinutes', 0);
         SmartLists.setElementValue(page, '#playlistShuffleMode', 'None');
+        SmartLists.setElementChecked(page, '#playlistShuffleAutoContinue', true);
         SmartLists.setElementValue(page, '#autoRefreshMode', 'OnLibraryChanges');
         SmartLists.setElementChecked(page, '#playlistIsPublic', false);
         SmartLists.setElementChecked(page, '#playlistIsEnabled', true);
