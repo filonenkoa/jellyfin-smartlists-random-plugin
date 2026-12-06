@@ -234,7 +234,10 @@ fire-and-forget with the existing full try/catch, and shares one private helper 
 - **Start:** `GetUpcomingAsync` → skip unless the started item is in `upcoming` → `PushAsync` with
   `facts = ShuffleSessionFacts.Extract(session.NowPlayingQueue, e.Item.Id)`.
 - **Stop:** `ConsumeAsync` first (unchanged playlist rewrite), then push only when
-  `e.PlayedToCompletion && facts.QueueRemaining == 0`, using the window returned by `ConsumeAsync`.
+  the item was actually consumed from this round (`result.Consumed`), the stopped item was the last in the session
+  queue (`facts.QueueRemaining == 0`), and playback completed (`e.PlayedToCompletion`), using the window returned by
+  `ConsumeAsync`. The `Consumed` gate is what keeps decision 7.5 true at the queue boundary: finishing an unrelated
+  item must not append the round to that device.
 - Session facts come from `e.Session` (`Id`, `UserId`, `SupportsMediaControl`, `NowPlayingQueue`). No session,
   empty session user, or unmapped user → no push, consumption still uses the existing `BuildUsers` path.
 - `Information` logs: `Consumed shuffle item ...`, `Pushed N items to session ... for playlist '...'`,
