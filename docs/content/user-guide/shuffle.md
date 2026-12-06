@@ -10,6 +10,7 @@ Smart playlists can play items in a real random order: every item plays exactly 
 - **Two values**:
     - **Normal order** (default): the sort options define the order, as before.
     - **Shuffle (no repeats)**: round-based shuffle playback, as described on this page.
+- **Keep playing after an item ends**: a checkbox next to **Shuffle playback**, on playlists only. It is **on by default**, including for playlists created before the option existed. While it is on, the plugin adds the next unplayed items of the round to the play queue of the device that is playing, so one Play click becomes a stream that continues across round boundaries (see [Client Queues](#client-queues)). Turning it off gives the previous behavior: the playlist shrinks on the server and the client queue is left alone. It does nothing while **Shuffle playback** is **Normal order**.
 - **Different from the Random sort**: the **Random** sort still randomizes the order once per refresh (see [Sorting and Limits](sorting-and-limits.md#random)). Shuffle tracks which items have been played and avoids repeats until the round is exhausted.
 - **Your sorts are preserved**: while shuffle is on, your configured sort options are still saved but do not affect the round order. They apply again if you turn shuffle off.
 
@@ -48,7 +49,18 @@ See [Sorting and Limits](sorting-and-limits.md) for details on [Max Items](sorti
 
 ## Client Queues
 
-A client that has already loaded the playlist into a play queue keeps that queue. The plugin cannot insert or reorder items in it. The rewritten order takes effect the next time the client opens the playlist or starts a new play action.
+With **Keep playing after an item ends** on, the plugin adds the next unplayed items of the round to the play queue of the device that reported the playback, through Jellyfin's remote-control play command. One Play click therefore covers the whole round and continues into the next one:
+
+- **Play all** loads the current visible window into the queue. As it runs low, the plugin appends more items: it tops up once **5 or fewer** unplayed items remain ahead of the one playing, and each batch is capped at **50 items**.
+- **Playing a single item** works the same way: the plugin queues what comes next in the round on that device.
+- **The visible playlist still shrinks** as items are consumed. The client queue is independent of it, so items the plugin has already pushed stay in the queue even after they leave the playlist.
+- **No repeats on one device**: an item is pushed at most once per round per device, and the pushed order is the round order. A new round is pushed again, as expected.
+- **A stop in the middle of an item is silence**: only playback that ran to its end continues the stream. The stopped item is still marked as played, so it does not come back in this round.
+- **Finishing an item that is not part of the round** does nothing: the round is not started or extended on that device.
+- **A queue that already ended** can be restarted: if the last item played to completion, the push starts playback again on the web client, which opens fullscreen. That is the intended endless behavior, and it cannot happen for a mid-item stop.
+
+!!! note "Who gets pushed to, and who does not"
+    Items are added only to sessions that accept media control, only for the user mapped to the playlist, and never to a session in a **SyncPlay** group — SyncPlay owns that queue. Clients that ignore remote-control commands, which includes some TV and mobile apps, keep their own queue end: playback there still stops after the last item the client loaded. A failed push never disturbs the round — consumption happens regardless, and the next playback event retries.
 
 ## Media Types
 
@@ -89,6 +101,13 @@ Earlier versions offered three shuffle sort options — **Round Based Shuffle**,
 - Create an audio playlist of workout tracks, set **Shuffle playback** to **Shuffle (no repeats)**, and set **Max Playtime** to 45 minutes.
 - The playlist shows about 45 minutes of unplayed tracks. As tracks are consumed, the next unplayed tracks slide in.
 - The round still covers every matching track, so nothing repeats until all of them have played.
+
+### Cartoons On Unattended
+
+- Create a playlist of cartoons, set **Shuffle playback** to **Shuffle (no repeats)** and leave **Keep playing after an item ends** on.
+- Press Play once: the cartoons play in random order, each one exactly once, and as the queue runs low the plugin adds the next unplayed cartoons.
+- When the round is exhausted a fresh shuffle starts and the same queue keeps going — no second click, ever.
+- Stop in the middle of an episode when you want it to end there, and the player stays silent until you press Play again.
 
 ### Discovery Playlist with Auto-Refresh
 
