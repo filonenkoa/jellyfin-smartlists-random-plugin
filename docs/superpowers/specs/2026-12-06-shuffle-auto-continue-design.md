@@ -112,6 +112,10 @@ mid-item stop.
 | 7.11 | Record pushed ids only when the send reports delivery | A `SendPlayCommand` to a session with no connected controller returns success and sends nothing; recording those ids would lose the batch for the rest of the round |
 | 7.12 | All push errors caught and logged at `Warning`; consumption unaffected | Push is a bonus, not part of round integrity |
 | 7.13 | The pusher serializes per ledger key and merges instead of overwriting | Session events arrive fire-and-forget; two overlapping calls would otherwise send the same batch twice and forget the loser's ids |
+| 7.14 | Exclude the **currently playing item** from the batch, not just the ids ahead of it | Consumption happens on stop, so the item that just started is still in the unplayed window; pushing it would play it twice and keep the queue from ever reading as exhausted, killing the boundary push |
+| 7.15 | The boundary push also fires when the stopped item was already consumed in this round (`AlreadyConsumed`) | Jellyfin can report the final stop twice (session cleanup); requiring only `Consumed` would make the second event silence the stream. An unrelated item is neither consumed nor last-played, so 7.5 still holds |
+| 7.16 | A single-`Episode` batch is extended to two ids when another candidate exists, instead of skipped | This deployment plays cartoons; a window narrowed to one episode would otherwise never continue |
+| 7.17 | `Information` is reserved for the three decisions a user greps for (`Consumed`, `Pushed N`, `Skipped shuffle push`); "session not targeted" diagnostics are `Debug` | Per-event `Information` lines from every household member watching something else fill the log |
 
 ## 8. Architecture
 
@@ -143,6 +147,7 @@ public sealed record ShuffleQueuePlanInput(
     ShufflePushTrigger Trigger,
     IReadOnlyList<Guid> Upcoming,        // unplayed round items, in round order
     IReadOnlyList<Guid> AheadIds,              // ids the client will still play after the current item
+    Guid CurrentItemId,                  // the item the session is playing now - never re-queued
     IReadOnlySet<Guid> AlreadyPushed,    // ids already pushed to this session in this round
     int QueueRemaining,                  // items ahead of the current item in the session queue
     int QueueReported,                   // total ids in the session queue snapshot (0 = client reported nothing)
@@ -182,14 +187,22 @@ public interface IPlayCommandSender
 public sealed record ShufflePushRequest(
     string SessionId, Guid PlaylistId, string PlaylistName, int RoundNumber,
     ShufflePushTrigger Trigger, ShuffleSessionFacts Facts, IReadOnlyList<Guid> Upcoming,
+    Guid CurrentItemId,
     bool AutoContinueEnabled, bool InSyncPlayGroup, bool SupportsMediaControl,
     bool StartedItemIsUpcoming, bool PlayedToCompletion);
 
 public Task<bool> PushAsync(ShufflePushRequest request, CancellationToken cancellationToken);
 
+// Core/Shuffle/ShuffleStopGate.cs - pure, primitives only, so the silence rules are testable
+public static bool ShouldPushOnStop(
+    ShuffleSessionFacts facts, bool consumed, bool alreadyConsumed, bool playedToCompletion, out string reason);
+
 // Services/Playlists/ShuffleService.cs
 public readonly record struct ShuffleUpcoming(int RoundNumber, IReadOnlyList<Guid> ItemIds);
-public readonly record struct ShuffleConsumeResult(bool Consumed, int RoundNumber, IReadOnlyList<Guid> Window);
+// AlreadyConsumed: the item was already marked played in this round, so this stop is a duplicate report.
+// It licenses the round-boundary push without letting an unrelated item start the round.
+public readonly record struct ShuffleConsumeResult(
+    bool Consumed, bool AlreadyConsumed, int RoundNumber, IReadOnlyList<Guid> Window);
 public Task<ShuffleUpcoming> GetUpcomingAsync(SmartPlaylistDto dto, User user, CancellationToken cancellationToken);
 public Task<ShuffleConsumeResult> ConsumeAsync(SmartPlaylistDto dto, User user, Guid itemId, CancellationToken cancellationToken);
 ```
@@ -204,7 +217,10 @@ public Task<ShuffleConsumeResult> ConsumeAsync(SmartPlaylistDto dto, User user, 
 5. `Trigger == Start && !StartedItemIsUpcoming` → skip `"started item is not part of the current round"`.
 6. `Trigger == Start && QueueRemaining > Threshold` → skip `"queue has N items left"`.
 7. `Trigger == EndOfQueue && !PlayedToCompletion` → skip `"playback did not complete"`.
-8. Candidates = `Upcoming` excluding `AheadIds` and `AlreadyPushed`, preserving round order.
+8. Candidates = `Upcoming` excluding `AheadIds`, the **currently playing item**, and `AlreadyPushed`, preserving round order.
+   The current item must be excluded explicitly: consumption happens on stop, so the item that just started is still
+   in the unplayed window, and `AheadIds` does not cover it. Without this the top-up re-queues the playing item and
+   the duplicate keeps the queue from ever reaching the exhausted state the boundary push waits for.
 9. Take the first `BatchSize`.
 10. Empty → skip `"no new items"`.
 11. Otherwise return the batch.
@@ -221,9 +237,13 @@ resolves to an `Episode` is dropped, because the pusher - not the planner - owns
 `ShuffleQueuePusher` holds `ConcurrentDictionary<string, LedgerEntry>` keyed by `{sessionId:N}:{playlistId:N}`,
 where `LedgerEntry` is `(int RoundNumber, HashSet<Guid> Pushed, DateTime LastUsedUtc)`. A lookup with a
 different `RoundNumber` replaces the entry with an empty set. On a send that reported delivery, the batch ids
-are merged into the set (never overwritten, so an overlapping call cannot lose ids). Each key is serialized
-with its own `SemaphoreSlim` held across ledger read, planning, send, and merge, because session events arrive
-fire-and-forget. When the dictionary exceeds 100 entries, the least recently used are removed.
+are merged into the set (never overwritten, so an overlapping call cannot lose ids), and `LastUsedUtc` is stamped
+on any attempt that reaches the send, so a session that keeps skipping is not evicted and does not re-push what it
+already played. Each key is serialized with its own `SemaphoreSlim` held across ledger read, planning, send, and
+merge, because session events arrive fire-and-forget. The pusher also counts in-flight pushes per key: the ledger
+trim never evicts a key whose push is inside its gate, and a gate is pruned and disposed only when its key has
+neither a ledger entry nor an in-flight push. When the ledger exceeds 100 entries, the least recently used are
+removed.
 
 ### 8.5 Hosted service flow
 
@@ -232,26 +252,29 @@ fire-and-forget with the existing full try/catch, and shares one private helper 
 `RoundBased` playlist mapped to the session user:
 
 - **Start:** `GetUpcomingAsync` → skip unless the started item is in `upcoming` → `PushAsync` with
-  `facts = ShuffleSessionFacts.Extract(session.NowPlayingQueue, e.Item.Id)`.
-- **Stop:** `ConsumeAsync` first (unchanged playlist rewrite), then push only when
-  the item was actually consumed from this round (`result.Consumed`), the stopped item was the last in the session
-  queue (`facts.QueueRemaining == 0`), and playback completed (`e.PlayedToCompletion`), using the window returned by
-  `ConsumeAsync`. The `Consumed` gate is what keeps decision 7.5 true at the queue boundary: finishing an unrelated
-  item must not append the round to that device.
+  `facts = ShuffleSessionFacts.Extract(session.NowPlayingQueue, e.Item.Id)` and `CurrentItemId = e.Item.Id`.
+- **Stop:** `ConsumeAsync` first (unchanged playlist rewrite), then the decision goes through the pure
+  `ShuffleStopGate.ShouldPushOnStop(facts, result.Consumed, result.AlreadyConsumed, e.PlayedToCompletion, out reason)`,
+  which requires: the session reported a queue at all, the item belongs to this round (`Consumed` or
+  `AlreadyConsumed`), the stopped item was the last in the session queue (`facts.QueueRemaining == 0`), and playback
+  completed. Push with the window and round number returned by `ConsumeAsync`, and `CurrentItemId = e.Item.Id`.
+  The round-membership gate is what keeps decision 7.5 true at the queue boundary: finishing an unrelated item
+  must not append the round to that device.
 - Session facts come from `e.Session` (`Id`, `UserId`, `SupportsMediaControl`, `NowPlayingQueue`). No session,
-  empty session user, or unmapped user → no push, consumption still uses the existing `BuildUsers` path.
+  empty session user, or unmapped user → no push, consumption still uses the existing `BuildUsers` path. A failure
+  to read the playlist store or the session user removes the *push target* only - consumption must still run.
 - `Information` logs: `Consumed shuffle item ...`, `Pushed N items to session ... for playlist '...'`,
-  `Skipped shuffle push: <reason> ...`.
+  `Skipped shuffle push: <reason> ...`. Session-level "not targeted" notes are `Debug` (decision 7.17).
 
 `inSyncPlayGroup` is read through `ISyncPlayManager.IsUserActive(sessionUser.Id)`; a resolution or call failure
 is treated as `true` (do not push).
 
 ### 8.6 Configuration defaults
 
-`ShuffleAutoContinue` is a `bool` defaulting to `true`, serialized with
-`JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)`, so existing files stay unchanged and load as
-on. The user-page update path preserves it the same way it preserves `ShuffleMode` when the request arrives as
-the non-polymorphic DTO.
+`ShuffleAutoContinue` is a `bool` defaulting to `true` and is serialized **unconditionally** - a
+`JsonIgnore(Condition = WhenWritingDefault)` would drop `false` and silently turn the option back on at load.
+Existing files simply omit the field and load as on. The user-page update path preserves it the same way it
+preserves `ShuffleMode` when the request arrives as the non-polymorphic DTO.
 
 ## 9. Edge cases
 
@@ -265,6 +288,9 @@ the non-polymorphic DTO.
 | Two devices of the same user | Each session has its own ledger; both may receive the same item - allowed, they are different queues |
 | Round item played from the library on another device | That device is pushed too: the round advanced, so continuing it there is the feature |
 | Client reports no queue snapshot at `PlaybackStart` | No push at the start; the `PlaybackStopped` net still applies when the item completes |
+| Client reports no queue snapshot at `PlaybackStopped` | No push: `QueueRemaining == 0` there means "unknown", not "exhausted", and appending would duplicate the client's own queue |
+| Duplicate stop report for the round's last item | The second report consumes nothing new but still licenses the boundary push (`AlreadyConsumed`), so the stream survives it |
+| Window narrowed to a single `Episode` | Extended to two ids when another candidate exists (decision 7.16); skipped only when there is no second candidate |
 | Multi-user playlist | Only the session's mapped user is pushed |
 | Playlist switched to `Normal order` mid-playback | Existing bail in `ConsumeAsync` also stops pushes |
 | Server shutdown | `_cts` cancellation propagates; `ObjectDisposedException` from disposed sender is caught and logged |
@@ -273,13 +299,19 @@ the non-polymorphic DTO.
 
 Unit tests (xunit, hand-written fakes, no mocking library):
 
-- `ShuffleQueuePlannerTests` - every rule of 8.3, order preservation, batch cap.
+- `ShuffleQueuePlannerTests` - every rule of 8.3, order preservation, batch cap, and that the **currently playing
+  item is never in the batch**.
 - `ShuffleSessionFactsTests` - missing item, current item at end, mid-queue.
 - `ShuffleQueuePusherTests` - fake `IPlayCommandSender`: dedup per round, round rollover resets, LRU trim,
-  ids not recorded on sender failure, exceptions from the sender do not escape.
+  ids not recorded on sender failure, exceptions from the sender do not escape, overlapping calls for one key send
+  once. Fixtures model a realistic queue - played items plus the current item plus the ids ahead - so a queue of
+  only-ahead items cannot hide a regression.
+- `ShufflePushDecisionTests` - the silence rules: mid-item stop, exhausted queue on a foreign item, no snapshot,
+  duplicate stop of the round's last item.
 - `ShuffleServiceUpcomingTests` - `GetUpcomingAsync` returns the window without writing state and honors the
-  lock; `ConsumeAsync` returns round number and window.
-- `SmartListDtoSerializationTests` - `ShuffleAutoContinue` omitted when true, present when false.
+  lock; `ConsumeAsync` returns round number, window, and whether the item was already consumed.
+- `SmartListDtoSerializationTests` - `ShuffleAutoContinue` written explicitly for both `true` and `false`, and
+  absent from an old file loading as `true`.
 - `DtoMapperTests` - field carried through `ToPlaylistDto`.
 
 Manual integration checklist on the live server (the user's `TestCartoonReshuffle1Hour`):
