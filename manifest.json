@@ -9,6 +9,14 @@
     "imageUrl": "https://raw.githubusercontent.com/filonenkoa/jellyfin-smartlists-random-plugin/main/images/logo.jpg",
     "versions": [
       {
+        "version": "1.2.0",
+        "targetAbi": "12.4.0",
+        "sourceUrl": "https://github.com/filonenkoa/jellyfin-smartlists-random-plugin/releases/download/v1.2.0/Jellyfin.Plugin.SmartListsRandom_v1.2.0.zip",
+        "checksum": "0468C814D73C70A1F82D8463AE55668A",
+        "changelog": "<!-- Release notes generated using configuration in .github/release.yml at v1.2.0 -->\n\n\n\n**Full Changelog**: https://github.com/filonenkoa/jellyfin-smartlists-random-plugin/compare/v1.1.1...v1.2.0",
+        "timestamp": "2026-12-06"
+      },
+      {
         "version": "1.1.1",
         "targetAbi": "12.4.0",
         "sourceUrl": "https://github.com/filonenkoa/jellyfin-smartlists-random-plugin/releases/download/v1.1.1/Jellyfin.Plugin.SmartListsRandom_v1.1.1.zip",
